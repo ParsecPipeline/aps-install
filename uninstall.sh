@@ -25,7 +25,9 @@ Usage: uninstall.sh [flags]
   --purge-indexes        ALSO empty the node-local astrometry index directory on every node that holds it and
                          remove the node labels/annotations (runs a short privileged pod per node, in <ns>-system while that
                          namespace exists, else in a temporary privileged namespace that is deleted afterwards)
-  --index-image IMG      image for the purge pods (default: the release's index-fetcher image, read before uninstall)
+  --purge-catalog        ALSO empty the node-local reference-catalog directory (referenceCatalog.hostPath) on every node that holds it and
+                         remove the node label aps/catalog-set and the aps/catalog-progress annotation (same purge pods as --purge-indexes)
+  --index-image IMG      image for the purge pods (default: the release's index-fetcher / catalog-fetcher image, read before uninstall)
   --remove-k3s           ALSO remove the single-node k3s that install.sh --bootstrap installed, last, by running its
                          k3s-uninstall.sh (needs root). This deletes the WHOLE cluster and all data stored in it, whatever
                          the other flags say; add --purge-indexes to also empty the node-local index directory
@@ -59,7 +61,7 @@ ASSUME_YES="${APS_ASSUME_YES:-}"
 HELM_VERSION="${APS_HELM_VERSION:-}"   # default: PINNED_HELM_VERSION (see ensure_helm)
 HELM_BASE_URL="${APS_HELM_BASE_URL:-https://get.helm.sh}"
 TTY_DEV="${APS_TTY:-/dev/tty}"   # test seam
-PURGE_DATA=""; PURGE_CRDS=""; PURGE_INDEXES=""; INDEX_IMAGE=""; REMOVE_K3S=""; SKIP_CLUSTER=""
+PURGE_DATA=""; PURGE_CRDS=""; PURGE_INDEXES=""; PURGE_CATALOG=""; INDEX_IMAGE=""; REMOVE_K3S=""; SKIP_CLUSTER=""
 K3S_UNINSTALL="${APS_K3S_UNINSTALL:-/usr/local/bin/k3s-uninstall.sh}"     # test seam
 K3S_KUBECONFIG="${APS_K3S_KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"          # test seam
 
@@ -72,6 +74,7 @@ while [ $# -gt 0 ]; do
     --purge-data|--purge) PURGE_DATA=1; shift ;;
     --purge-crds) PURGE_CRDS=1; shift ;;
     --purge-indexes) PURGE_INDEXES=1; shift ;;
+    --purge-catalog) PURGE_CATALOG=1; shift ;;
     --remove-k3s) REMOVE_K3S=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     --help|-h) usage; exit 0 ;;
@@ -153,6 +156,7 @@ confirm() {
   [ -z "$PURGE_DATA" ] || _what="the release \"$REL\" in namespace \"$NS\" AND ALL ITS DATA (database, stored frames, accounts, secrets)"
   [ -z "$PURGE_CRDS" ] || _what="$_what AND the Argo CRDs (every Argo Workflow on the cluster)"
   [ -z "$PURGE_INDEXES" ] || _what="$_what AND the node-local astrometry indexes"
+  [ -z "$PURGE_CATALOG" ] || _what="$_what AND the node-local reference catalog"
   [ -z "$REMOVE_K3S" ] || _what="$_what AND THEN THE WHOLE single-node k3s cluster with everything stored in it"
   printf 'Uninstall %s on context "%s"? [y/N] ' "$_what" "${CUR_CTX:-local}" >&2
   _ans=""
@@ -160,10 +164,10 @@ confirm() {
   case "$_ans" in y|Y|yes|YES) return 0 ;; *) die 2 "aborted by the user" ;; esac
 }
 
-purge_pod() { # purge_pod NODE IMAGE HOSTPATH NAMESPACE: empty the hostPath on NODE with a one-shot pod pinned there
-  _node="$1"; _img="$2"; _path="$3"; _pns="$4"
-  _pod="aps-index-purge-$(printf '%s' "$_node" | tr 'A-Z.' 'a-z-' | cut -c1-40)"
-  _ov="{\"spec\":{\"nodeName\":\"$_node\",\"restartPolicy\":\"Never\",\"tolerations\":[{\"operator\":\"Exists\"}],\"securityContext\":{\"runAsUser\":0},\"containers\":[{\"name\":\"purge\",\"image\":\"$_img\",\"imagePullPolicy\":\"IfNotPresent\",\"command\":[\"sh\",\"-c\",\"find /indexes -mindepth 1 -delete\"],\"volumeMounts\":[{\"name\":\"indexes\",\"mountPath\":\"/indexes\"}]}],\"volumes\":[{\"name\":\"indexes\",\"hostPath\":{\"path\":\"$_path\",\"type\":\"DirectoryOrCreate\"}}]}}"
+purge_pod() { # purge_pod NODE IMAGE HOSTPATH NAMESPACE [KIND]: empty the hostPath on NODE with a one-shot pod pinned there (KIND index | catalog)
+  _node="$1"; _img="$2"; _path="$3"; _pns="$4"; _kind="${5:-index}"
+  _pod="aps-$_kind-purge-$(printf '%s' "$_node" | tr 'A-Z.' 'a-z-' | cut -c1-40)"
+  _ov="{\"spec\":{\"nodeName\":\"$_node\",\"restartPolicy\":\"Never\",\"tolerations\":[{\"operator\":\"Exists\"}],\"securityContext\":{\"runAsUser\":0},\"containers\":[{\"name\":\"purge\",\"image\":\"$_img\",\"imagePullPolicy\":\"IfNotPresent\",\"command\":[\"sh\",\"-c\",\"find /target -mindepth 1 -delete\"],\"volumeMounts\":[{\"name\":\"indexes\",\"mountPath\":\"/target\"}]}],\"volumes\":[{\"name\":\"indexes\",\"hostPath\":{\"path\":\"$_path\",\"type\":\"DirectoryOrCreate\"}}]}}"
   kc -n "$_pns" delete pod "$_pod" --ignore-not-found >/dev/null 2>&1
   kc -n "$_pns" run "$_pod" --image "$_img" --restart=Never --overrides "$_ov" >/dev/null || return 1
   kc -n "$_pns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$_pod" --timeout=180s >/dev/null || { kc -n "$_pns" logs "$_pod" >&2; kc -n "$_pns" delete pod "$_pod" --ignore-not-found >/dev/null 2>&1; return 1; }
@@ -187,7 +191,7 @@ cluster_uninstall() {
   [ -z "${_rv#*|}" ] || SYS_NS="${_rv#*|}"
 
   # Read what the purge needs BEFORE the release (and with it the DaemonSet) disappears.
-  IX_IMAGE=""; IX_PATH="${APS_INDEX_PATH:-/var/lib/aps/astrometry-index}"; IX_LABEL="aps/index-set"
+  IX_IMAGE=""; IX_NODES=""; IX_PATH="${APS_INDEX_PATH:-/var/lib/aps/astrometry-index}"; IX_LABEL="aps/index-set"
   if [ -n "$PURGE_INDEXES" ]; then
     if _info="$(kc -n "$SYS_NS" get ds "$REL-index-fetcher" -o 'jsonpath={.spec.template.spec.containers[0].image}|{.spec.template.spec.volumes[?(@.name=="indexes")].hostPath.path}|{.spec.template.spec.containers[0].env[?(@.name=="LABEL_KEY")].value}' 2>/dev/null)"; then
       _i=""; _p=""; _l=""
@@ -202,6 +206,23 @@ EOF
     IX_NODES="$(
       { kc -n "$SYS_NS" get pods -l "app.kubernetes.io/instance=$REL,app.kubernetes.io/component=index-fetcher" -o 'jsonpath={range .items[*]}{.spec.nodeName}{"\n"}{end}' 2>/dev/null
         kc get nodes -l "$IX_LABEL" -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null; } | grep -v '^$' | sort -u)"
+  fi
+
+  # Same for --purge-catalog (the catalog fetcher's DaemonSet: image | hostPath | label key).
+  CT_IMAGE=""; CT_PATH="${APS_REFCAT_DIR:-/var/lib/aps/refcat}"; CT_LABEL="aps/catalog-set"; CT_NODES=""
+  if [ -n "$PURGE_CATALOG" ]; then
+    if _info="$(kc -n "$SYS_NS" get ds "$REL-catalog-fetcher" -o 'jsonpath={.spec.template.spec.containers[0].image}|{.spec.template.spec.volumes[?(@.name=="catalog")].hostPath.path}|{.spec.template.spec.containers[0].env[?(@.name=="LABEL_KEY")].value}' 2>/dev/null)"; then
+      _i=""; _p=""; _l=""
+      IFS='|' read -r _i _p _l <<EOF
+$_info
+EOF
+      CT_IMAGE="${_i:-}"; CT_PATH="${_p:-$CT_PATH}"; CT_LABEL="${_l:-$CT_LABEL}"
+    fi
+    [ -z "$INDEX_IMAGE" ] || CT_IMAGE="$INDEX_IMAGE"
+    [ -n "$CT_IMAGE" ] || [ -n "$REMOVE_K3S" ] || die 2 "--purge-catalog needs the catalog-fetcher image and the release has no DaemonSet any more: pass --index-image <image> (the same image)"
+    CT_NODES="$(
+      { kc -n "$SYS_NS" get pods -l "app.kubernetes.io/instance=$REL,app.kubernetes.io/component=catalog-fetcher" -o 'jsonpath={range .items[*]}{.spec.nodeName}{"\n"}{end}' 2>/dev/null
+        kc get nodes -l "$CT_LABEL" -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null; } | grep -v '^$' | sort -u)"
   fi
 
   if hm status "$REL" -n "$NS" >/dev/null 2>&1; then
@@ -233,25 +254,40 @@ EOF
     fi
   fi
 
-  if [ -n "$PURGE_INDEXES" ]; then
+  if [ -n "$PURGE_INDEXES$PURGE_CATALOG" ]; then
     _failed=0
     # The privileged purge pod needs a namespace that allows hostPath + root: the system namespace if it is still there
     # (the release is gone and so is it, usually), else a temporary privileged one that is always deleted afterwards.
     PURGE_NS="$SYS_NS"; TMP_NS=""
-    if [ -n "$IX_NODES" ] && [ -n "$IX_IMAGE" ] && ! kc get namespace "$SYS_NS" >/dev/null 2>&1; then
-      TMP_NS="aps-purge-$$"; PURGE_NS="$TMP_NS"
-      kc create namespace "$TMP_NS" >/dev/null && kc label namespace "$TMP_NS" pod-security.kubernetes.io/enforce=privileged --overwrite >/dev/null \
-        || die 3 "cannot create the temporary namespace $TMP_NS for the purge pods"
-    fi
-    for _n in $IX_NODES; do
-      [ -n "$IX_IMAGE" ] || break
-      if purge_pod "$_n" "$IX_IMAGE" "$IX_PATH" "$PURGE_NS"; then
-        kc label node "$_n" "$IX_LABEL-" >/dev/null 2>&1 || true
-        kc annotate node "$_n" "${IX_LABEL%/*}/index-progress-" >/dev/null 2>&1 || true
-      else
-        warn "could not empty $IX_PATH on node $_n"; _failed=1
+    if { [ -n "$PURGE_INDEXES" ] && [ -n "$IX_NODES" ] && [ -n "$IX_IMAGE" ]; } || { [ -n "$PURGE_CATALOG" ] && [ -n "$CT_NODES" ] && [ -n "$CT_IMAGE" ]; }; then
+      if ! kc get namespace "$SYS_NS" >/dev/null 2>&1; then
+        TMP_NS="aps-purge-$$"; PURGE_NS="$TMP_NS"
+        kc create namespace "$TMP_NS" >/dev/null && kc label namespace "$TMP_NS" pod-security.kubernetes.io/enforce=privileged --overwrite >/dev/null \
+          || die 3 "cannot create the temporary namespace $TMP_NS for the purge pods"
       fi
-    done
+    fi
+    if [ -n "$PURGE_INDEXES" ]; then
+      for _n in $IX_NODES; do
+        [ -n "$IX_IMAGE" ] || break
+        if purge_pod "$_n" "$IX_IMAGE" "$IX_PATH" "$PURGE_NS" index; then
+          kc label node "$_n" "$IX_LABEL-" >/dev/null 2>&1 || true
+          kc annotate node "$_n" "${IX_LABEL%/*}/index-progress-" >/dev/null 2>&1 || true
+        else
+          warn "could not empty $IX_PATH on node $_n"; _failed=1
+        fi
+      done
+    fi
+    if [ -n "$PURGE_CATALOG" ]; then
+      for _n in $CT_NODES; do
+        [ -n "$CT_IMAGE" ] || break
+        if purge_pod "$_n" "$CT_IMAGE" "$CT_PATH" "$PURGE_NS" catalog; then
+          kc label node "$_n" "$CT_LABEL-" >/dev/null 2>&1 || true
+          kc annotate node "$_n" "${CT_LABEL%/*}/catalog-progress-" >/dev/null 2>&1 || true
+        else
+          warn "could not empty $CT_PATH on node $_n"; _failed=1
+        fi
+      done
+    fi
     [ -z "$TMP_NS" ] || kc delete namespace "$TMP_NS" --ignore-not-found --wait --timeout=120s >/dev/null 2>&1 || true
     [ "$_failed" = 0 ] || die 3 "some nodes could not be purged"
   fi
@@ -275,6 +311,7 @@ EOF
   [ -n "$PURGE_DATA" ] || _kept="$_kept the data volumes and Secret ${REL}-secrets (--purge-data deletes them);"
   [ -n "$PURGE_CRDS" ] || _kept="$_kept the Argo CRDs (--purge-crds);"
   [ -n "$PURGE_INDEXES" ] || _kept="$_kept the node-local astrometry indexes (--purge-indexes);"
+  [ -n "$PURGE_CATALOG" ] || _kept="$_kept the node-local reference catalog (--purge-catalog);"
   if [ -n "$_kept" ]; then
     say "kept:${_kept%;}"
     say "Re-running install.sh restores the application on top of the kept data."
@@ -305,7 +342,12 @@ remove_k3s() {
     rm -rf "$_ixp" && say "removed $_ixp"
     rmdir "$(dirname "$_ixp")" 2>/dev/null || true
   fi
-  say "k3s removed. Not touched: the node-local astrometry indexes under /var/lib/aps unless --purge-indexes was given, and anything k3s left in /var/lib/rancher that its uninstaller keeps."
+  if [ -n "$PURGE_CATALOG" ]; then
+    _ctp="${CT_PATH:-${APS_REFCAT_DIR:-/var/lib/aps/refcat}}"
+    rm -rf "$_ctp" && say "removed $_ctp"
+    rmdir "$(dirname "$_ctp")" 2>/dev/null || true
+  fi
+  say "k3s removed. Not touched: the node-local astrometry indexes and reference catalog under /var/lib/aps unless --purge-indexes / --purge-catalog was given, and anything k3s left in /var/lib/rancher that its uninstaller keeps."
 }
 
 main() {

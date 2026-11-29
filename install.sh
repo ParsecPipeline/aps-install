@@ -18,7 +18,7 @@
 # Defaults rewritten at publish time by deploy/ci/package-chart.sh (aps_stamp_defaults); the committed values are the
 # "latest published chart" defaults.
 DEFAULT_CHART_URL="oci://ghcr.io/parsecpipeline/charts/aps" # @chart-url
-DEFAULT_VERSION="0.8.0" # @version
+DEFAULT_VERSION="0.9.0" # @version
 BRAND_NAME="Astro Pixel Platform" # @brand-name (generated from brand.yaml by deploy/helm/sync-brand.sh; this script is published alone)
 
 # --bootstrap (opt-in): single-node k3s. The pinned version, and the sha256 of the official installer script AT THAT
@@ -65,6 +65,12 @@ Usage: install.sh [flags]
                          seed this node's index directory from that set instead of the bundled wide files, and apply the set's chart profile
   --indexes-digest D     the manifest digest (sha256:...) the index set must have: required for a set this script has no stamped digest
                          for (development copies, unreleased sets); env APS_INDEXES_DIGEST. Never a way to skip verification
+  --catalog PRESET       with --download-bundle: also fetch the reference catalog (bright | standard | deep; the aps-catalog artifact,
+                         deploy/airgap/FORMAT.md) into DIR/catalog/PRESET, digest-verified and resumable (env APS_CATALOG_REPO). With --airgap:
+                         seed this node's catalog directory (referenceCatalog.hostPath) from it and pin referenceCatalog.digest, so the
+                         catalog DaemonSet needs no network
+  --catalog-digest D     the manifest digest (sha256:...) the catalog pack must have: required for a pack this script has no stamped digest
+                         for (development copies, unreleased packs); env APS_CATALOG_DIGEST. Never a way to skip verification
   --airgap DIR           install with no internet from a bundle written by --download-bundle: verifies the bundle (digest stamped into
                          this script, every blob), loads the images into k3s or microk8s on this host (or --registry), uses the bundled
                          Helm and chart, seeds the wide astrometry indexes (plateSolve.indexSource.mode=preSeeded) and never pulls an
@@ -204,6 +210,8 @@ parse_args() {
       --bundle-digest) [ $# -ge 2 ] || die 2 "--bundle-digest needs a value"; BUNDLE_DIGEST="$2"; BUNDLE_DIGEST_GIVEN=1; shift 2 ;;
       --indexes-digest) [ $# -ge 2 ] || die 2 "--indexes-digest needs a value"; INDEXES_DIGEST="$2"; shift 2 ;;
       --indexes) [ $# -ge 2 ] || die 2 "--indexes needs a set name"; INDEXES_SET="$2"; valid_index_set "$INDEXES_SET" || die 2 "--indexes: unknown set '$INDEXES_SET' (wide | 5200-lite | full)"; shift 2 ;;
+      --catalog-digest) [ $# -ge 2 ] || die 2 "--catalog-digest needs a value"; CATALOG_DIGEST="$2"; shift 2 ;;
+      --catalog) [ $# -ge 2 ] || die 2 "--catalog needs a preset name"; CATALOG_PRESET="$2"; valid_catalog_preset "$CATALOG_PRESET" || die 2 "--catalog: unknown preset '$CATALOG_PRESET' (bright | standard | deep)"; shift 2 ;;
       --airgap) [ $# -ge 2 ] || die 2 "--airgap needs the bundle directory"; AIRGAP="$2"; shift 2 ;;
       --registry) [ $# -ge 2 ] || die 2 "--registry needs a host[:port]"; REG_HOST="$2"; shift 2 ;;
       --bootstrap) BOOTSTRAP=1; shift ;;
@@ -1473,17 +1481,22 @@ jget() { awk -F'\t' -v p="$2" '$1 == p { print $2; exit }' "$1"; }
 jcount() { awk -F'\t' -v p="$1" 'BEGIN { m = -1 } index($1, p) == 1 { split(substr($1, length(p) + 1), a, "/"); if (a[1] + 0 > m) m = a[1] + 0 } END { print m + 1 }' "$2"; }
 
 # The root digest of this release's offline bundle, stamped at publish time (deploy/airgap/publish-bundle.sh).
-BUNDLE_DIGEST_STAMPED="sha256:48bbb45d6f99301203e3293750c8c1b9b94eb4a0507186b7efb36dd4d74fd611" # @bundle-digest
+BUNDLE_DIGEST_STAMPED="sha256:3d9371af80121094ca3cab0a771c114dba77ef04e2147aea1e9ab7f71f8bb46a" # @bundle-digest
 # The manifest digests of the published astrometry index sets ("SET=sha256:... SET=sha256:..."), stamped at release time from
 # deploy/airgap/index-sets.lock. A set is never read by tag alone: its manifest must match this list or --indexes-digest.
 INDEX_SET_DIGESTS_STAMPED="wide=sha256:f2567eedf4b6d4d1ce614a091cbcec98b0a999cd2b1bd5445de5a4dcdd8d267e" # @index-set-digests
 INDEXES_DIGEST="${APS_INDEXES_DIGEST:-}"
+# Same for the reference-catalog packs ("PRESET=sha256:..."), stamped from deploy/airgap/catalog-sets.lock.
+CATALOG_SET_DIGESTS_STAMPED="standard=sha256:ecac9b58f20b529a2a2629315f3c90a2ab7858ca623f64225e2e07b12f6ac691 deep=sha256:d4142e5d0c9a9020ef88611906554d5ae9eb97804861a3d69271b6e174fd62f1" # @catalog-set-digests
+CATALOG_DIGEST="${APS_CATALOG_DIGEST:-}"
 BUNDLE_DIGEST="${APS_BUNDLE_DIGEST:-}"; BUNDLE_DIGEST_GIVEN="${APS_BUNDLE_DIGEST:+1}"
 BUNDLE_REPO="${APS_BUNDLE_REPO:-parsecpipeline/aps-bundle}"
 BUNDLE_REGISTRY="${APS_BUNDLE_REGISTRY:-https://ghcr.io}"   # a test/lab seam; plain http is accepted only for loopback hosts
 BUNDLE_ARCH="amd64"
 DOWNLOAD_BUNDLE=""; INDEXES_SET=""; REG_REPO=""
 INDEXES_REPO="${APS_INDEXES_REPO:-${BUNDLE_REPO%/*}/aps-indexes}"
+CATALOG_PRESET=""
+CATALOG_REPO="${APS_CATALOG_REPO:-${BUNDLE_REPO%/*}/aps-catalog}"
 BREG_REALM=""; BREG_SERVICE=""
 DL_ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
 
@@ -1644,6 +1657,7 @@ download_bundle() {
     printf ']}\n'; } > "$DL_DIR/index.json"
   say "Bundle ready in $DL_DIR (root $BUNDLE_DIGEST). Install offline with: install.sh --airgap $DL_DIR"
   [ -z "$INDEXES_SET" ] || download_indexes
+  [ -z "$CATALOG_PRESET" ] || download_catalog
 }
 
 # valid_index_set NAME: the sets deploy/airgap/publish-indexes.sh publishes (profile per set: index_profile).
@@ -1661,43 +1675,78 @@ index_set_want() {
   printf '%s' "$_w"
 }
 
-# download_indexes: the set artifact <owner>/aps-indexes:SET into DIR/indexes/SET (manifest.json, blobs/sha256/<hex>, files/<title>).
-# The manifest is fetched by its pinned digest (stamped list or --indexes-digest) and refused unless its bytes hash to it; every file is
-# then verified against the digest and size the manifest lists.
-download_indexes() {
-  _want="$(index_set_want)" || exit $?
-  REG_REPO="$INDEXES_REPO"; BREG_TOK=""
-  _xd="$DL_DIR/indexes/$INDEXES_SET"
+# download_set WHAT REPO NAME WANT ARTIFACT_TYPE DEST TITLE_ERE HINT: the artifact REPO:NAME into DEST (manifest.json, blobs/sha256/<hex>,
+# files/<title>). The manifest is fetched by its pinned digest WANT and refused unless its bytes hash to it; every file is then verified
+# against the digest the manifest lists (reg_fetch). Sets DL_NFILES and DL_MD. WHAT ("index set", "reference catalog") words the messages.
+download_set() {
+  _what="$1"; _repo="$2"; _name="$3"; _want="$4"; _atype="$5"; _xd="$6"; _ere="$7"; _hint="$8"
+  REG_REPO="$_repo"; BREG_TOK=""
   mkdir -p "$_xd/blobs/sha256" "$_xd/files" || die 2 "cannot create $_xd"
-  say "Downloading index set $INDEXES_REPO:$INDEXES_SET into $_xd"
+  say "Downloading $_what $_repo:$_name into $_xd"
   _tries=0; : > "$TMP/set.json"
   while :; do
     _tries=$((_tries + 1))
     [ -z "$BREG_REALM" ] || [ -n "$BREG_TOK" ] || BREG_TOK="$(reg_token)" || BREG_TOK=""
     set -- -fsSL -o "$TMP/set.json" -H "Accept: application/vnd.oci.image.manifest.v1+json"
     [ -z "$BREG_TOK" ] || set -- "$@" -H "Authorization: Bearer $BREG_TOK"
-    curl "$@" "$BUNDLE_REGISTRY/v2/$INDEXES_REPO/manifests/$_want" && break
-    [ "$_tries" -lt 4 ] || die 2 "cannot read the index set $INDEXES_REPO:$INDEXES_SET (published? run deploy/airgap/publish-indexes.sh $INDEXES_SET)"
+    curl "$@" "$BUNDLE_REGISTRY/v2/$_repo/manifests/$_want" && break
+    [ "$_tries" -lt 4 ] || die 2 "cannot read the $_what $_repo:$_name (published? run $_hint)"
     BREG_TOK=""; sleep "${APS_DL_RETRY_WAIT:-2}"
   done
-  _md="sha256:$(digest_of "$TMP/set.json")"
-  [ "$_md" = "$_want" ] || die 3 "the index set manifest is $_md, not the pinned $_want: refusing it (the registry served other bytes, or the set was republished)"
-  cp "$TMP/set.json" "$_xd/blobs/sha256/${_md#sha256:}"; cp "$TMP/set.json" "$_xd/manifest.json"
+  DL_MD="sha256:$(digest_of "$TMP/set.json")"
+  [ "$DL_MD" = "$_want" ] || die 3 "the $_what manifest is $DL_MD, not the pinned $_want: refusing it (the registry served other bytes, or the set was republished)"
+  cp "$TMP/set.json" "$_xd/blobs/sha256/${DL_MD#sha256:}"; cp "$TMP/set.json" "$_xd/manifest.json"
   json_flat < "$_xd/manifest.json" > "$TMP/set.flat"
-  [ "$(jget "$TMP/set.flat" mediaType)" = "application/vnd.oci.image.manifest.v1+json" ] || die 3 "the index set is not an OCI image manifest"
-  [ "$(jget "$TMP/set.flat" artifactType)" = "application/vnd.aps.indexes.v1" ] || die 3 "$INDEXES_REPO:$INDEXES_SET is not an index set (artifactType)"
-  _nl="$(jcount layers/ "$TMP/set.flat")"; _i=0
-  [ "$_nl" -gt 0 ] || die 3 "the index set lists no files"
-  while [ "$_i" -lt "$_nl" ]; do
-    _ld="$(jget "$TMP/set.flat" "layers/$_i/digest")"; _title="$(jget "$TMP/set.flat" "layers/$_i/annotations/org.opencontainers.image.title")"
-    printf '%s' "$_title" | grep -Eq '^index-[0-9]{4}(-[0-9]{2})?\.fits$' || die 3 "index set file with an unusable name: '$_title'"
+  [ "$(jget "$TMP/set.flat" mediaType)" = "application/vnd.oci.image.manifest.v1+json" ] || die 3 "the $_what is not an OCI image manifest"
+  [ "$(jget "$TMP/set.flat" artifactType)" = "$_atype" ] || die 3 "$_repo:$_name is not a valid $_what (artifactType)"
+  layer_rows "$TMP/set.flat" > "$TMP/set.rows"
+  DL_NFILES="$(grep -c . "$TMP/set.rows")"; _i=0
+  [ "$DL_NFILES" -gt 0 ] || die 3 "the $_what lists no files"
+  while read -r _ld _lsz _title; do
+    printf '%s' "$_title" | grep -Eq "$_ere" || die 3 "$_what file with an unusable name: '$_title'"
+    valid_digest "$_ld" || die 3 "malformed digest for $_title in the $_what"
     _i=$((_i + 1))
-    say "  [$_i/$_nl] $_title"
+    say "  [$_i/$DL_NFILES] $_title"
     reg_fetch blobs "$_ld" "$_xd/blobs/sha256/${_ld#sha256:}"
     ln -sf "../blobs/sha256/${_ld#sha256:}" "$_xd/files/$_title"
-  done
-  say "Index set $INDEXES_SET ready in $_xd (manifest $_md, $_nl files). Install offline with: install.sh --airgap $DL_DIR --indexes $INDEXES_SET"
+  done < "$TMP/set.rows"
   REG_REPO=""
+}
+
+# layer_rows FLATFILE: one "<digest> <size> <file title>" line per layer of a flattened manifest ("-" for a missing field), in one pass.
+layer_rows() {
+  awk -F'\t' '$1 ~ /^layers\/[0-9]+\// {
+      split($1, a, "/"); n = a[2] + 0; k = substr($1, length("layers/" a[2] "/") + 1)
+      if (k == "digest") d[n] = $2; else if (k == "size") z[n] = $2; else if (k == "annotations/org.opencontainers.image.title") t[n] = $2
+      if (n > m) m = n; seen = 1 }
+    END { if (seen) for (i = 0; i <= m; i++) print (i in d ? d[i] : "-"), (i in z ? z[i] : "-"), (i in t ? t[i] : "-") }' "$1"
+}
+
+download_indexes() {
+  _want="$(index_set_want)" || exit $?
+  download_set "index set" "$INDEXES_REPO" "$INDEXES_SET" "$_want" application/vnd.aps.indexes.v1 "$DL_DIR/indexes/$INDEXES_SET" \
+    '^index-[0-9]{4}(-[0-9]{2})?\.fits$' "deploy/airgap/publish-indexes.sh $INDEXES_SET"
+  say "Index set $INDEXES_SET ready in $DL_DIR/indexes/$INDEXES_SET (manifest $DL_MD, $DL_NFILES files). Install offline with: install.sh --airgap $DL_DIR --indexes $INDEXES_SET"
+}
+
+# The reference-catalog presets deploy/airgap/publish-catalog.sh publishes.
+valid_catalog_preset() { case "$1" in bright|standard|deep) return 0 ;; *) return 1 ;; esac; }
+# catalog_want: the manifest digest of the pack CATALOG_PRESET (--catalog-digest, else the stamped list); refuses when there is none.
+catalog_want() {
+  _w="$CATALOG_DIGEST"
+  if [ -z "$_w" ]; then
+    for _e in $CATALOG_SET_DIGESTS_STAMPED; do [ "${_e%%=*}" = "$CATALOG_PRESET" ] && _w="${_e#*=}"; done
+  fi
+  [ -n "$_w" ] || die 2 "this copy of install.sh has no stamped digest for the reference catalog $CATALOG_PRESET (a development copy, or a pack published after this release): pass --catalog-digest sha256:... (the digest deploy/airgap/publish-catalog.sh printed or the release notes list)"
+  valid_digest "$_w" || die 2 "--catalog-digest must look like sha256:<64 hex digits>, got: $_w"
+  printf '%s' "$_w"
+}
+# download_catalog: <owner>/aps-catalog:PRESET into DIR/catalog/PRESET, same layout and verification as an index set.
+download_catalog() {
+  _want="$(catalog_want)" || exit $?
+  download_set "reference catalog" "$CATALOG_REPO" "$CATALOG_PRESET" "$_want" application/vnd.aps.catalog.v1 "$DL_DIR/catalog/$CATALOG_PRESET" \
+    '^(tiles-[0-9]{2}\.tar|manifest\.json)$' "deploy/airgap/publish-catalog.sh $CATALOG_PRESET"
+  say "Reference catalog $CATALOG_PRESET ready in $DL_DIR/catalog/$CATALOG_PRESET (manifest $DL_MD, $DL_NFILES files). Install offline with: install.sh --airgap $DL_DIR --catalog $CATALOG_PRESET"
 }
 
 # ---------------------------------------------------------------- --airgap DIR: install from the offline bundle
@@ -1790,6 +1839,42 @@ airgap_prepare() {
     cp "$(ag_need aps-chart.tgz)" "$CHART" || die 2 "cannot copy the bundled chart"
   fi
   airgap_index_profile
+  airgap_catalog_values
+}
+
+# --catalog PRESET with --airgap: the pack must have been downloaded (DIR/catalog/PRESET) and match its pinned digest; the chart is then
+# told which pack the node holds (referenceCatalog.preset and .digest). With the digest pinned the catalog DaemonSet never resolves a
+# tag: it finds the seeded set intact on disk, activates it and labels the node without touching the network. referenceCatalog.source=preSeeded
+# (set here even without --catalog) keeps the fetcher off the network entirely.
+airgap_catalog_values() {
+  [ "$(user_value referenceCatalog enabled)" != false ] || return 0
+  # seeded or not, the catalog fetcher must never reach a registry on an air-gapped install (chart: referenceCatalog.source=preSeeded)
+  [ -n "$(user_value referenceCatalog source)" ] || { add_user "--set"; add_user "referenceCatalog.source=preSeeded"; }
+  if [ -z "$CATALOG_PRESET" ]; then
+    warn "no reference catalog was seeded: photometry reports \"no reference catalog installed\" until one is. Download it with --download-bundle DIR --catalog PRESET and pass --catalog PRESET here, or copy a set onto the node later (the fetcher then picks it up; docs/install.md), or set referenceCatalog.enabled=false"
+    return 0
+  fi
+  [ -f "$AIRGAP/catalog/$CATALOG_PRESET/manifest.json" ] || die 2 "the reference catalog $CATALOG_PRESET is not in $AIRGAP: on a connected machine run install.sh --download-bundle $AIRGAP --catalog $CATALOG_PRESET"
+  _want="$(catalog_want)" || exit $?
+  blob_ok "$AIRGAP/catalog/$CATALOG_PRESET/manifest.json" "$_want" || die 3 "the catalog manifest in $AIRGAP/catalog/$CATALOG_PRESET does not match the pinned digest $_want: not the pack this installer was published with"
+  _ud="$(set_value referenceCatalog.digest)"
+  [ -z "$_ud" ] || [ "$_ud" = "$_want" ] || die 2 "--set referenceCatalog.digest=$_ud contradicts the seeded pack ($_want)"
+  [ -n "$_ud" ] || { add_user "--set"; add_user "referenceCatalog.digest=$_want"; }
+  [ -n "$(set_value referenceCatalog.preset)" ] || { add_user "--set"; add_user "referenceCatalog.preset=$CATALOG_PRESET"; }
+}
+
+# Online install: pin the catalog the way a release was published. When the user has not set referenceCatalog.digest (-f or --set) and
+# the stamped list has a digest for the effective preset (referenceCatalog.preset, else the chart default "standard"), pass it, so
+# the nodes pull exactly the pack this release names instead of following a moving tag.
+online_catalog_pin() {
+  [ "$(user_value referenceCatalog enabled)" != false ] || return 0
+  [ -z "$(user_value referenceCatalog digest)" ] || return 0
+  _op="$(user_value referenceCatalog preset)"; _op="${_op:-standard}"
+  _od=""
+  for _e in $CATALOG_SET_DIGESTS_STAMPED; do [ "${_e%%=*}" = "$_op" ] && _od="${_e#*=}"; done
+  [ -n "$_od" ] || return 0
+  valid_digest "$_od" || return 0
+  add_user "--set"; add_user "referenceCatalog.digest=$_od"
 }
 
 # --indexes SET with --airgap: the set must have been downloaded (DIR/indexes/SET) and the chart must provision exactly its files, so the
@@ -1952,6 +2037,81 @@ airgap_seed_set() {
     cp "$_src" "$_dir/.part/$_n" && chmod 0644 "$_dir/.part/$_n" && mv "$_dir/.part/$_n" "$_dir/$_n" || die 2 "cannot write $_dir/$_n"
   done
 }
+# airgap_seed_catalog: --catalog PRESET: lay the downloaded pack out exactly as the catalog DaemonSet would: <hostPath>/<first 12 hex of the
+# manifest digest>/ holding the pack's manifest.json and every tile (the bundles tiles-KK.tar unpacked, each bundle's members checked before
+# extraction and every tile verified against the sha256 in the pack's manifest.json, like verbs/solve/index-fetcher/catalog-fetch.sh) and
+# the set marker .set-<id> (one "name size" line per file, written last and atomically: its presence is what run.sh's verify_set trusts).
+# The `current` link and the node label are the DaemonSet's job (it switches `current` and labels once it finds the set intact;
+# referenceCatalog.digest is pinned, so no network). Needs tar on this host.
+airgap_seed_catalog() {
+  [ -n "$CATALOG_PRESET" ] && [ "$(user_value referenceCatalog enabled)" != false ] || return 0
+  _xd="$AIRGAP/catalog/$CATALOG_PRESET"; _want="$(catalog_want)" || exit $?
+  _id="$(printf '%s' "${_want#sha256:}" | cut -c1-12)"
+  _root="$(user_value referenceCatalog hostPath)"; _root="${_root:-${APS_REFCAT_DIR:-/var/lib/aps/refcat}}"
+  _dir="$_root/$_id"
+  command -v tar >/dev/null 2>&1 || die 2 "tar is required to unpack the reference catalog"
+  mkdir -p "$_dir/.part" && chmod 0755 "$_root" "$_dir" "$_dir/.part" 2>/dev/null || die 2 "cannot create the catalog directory $_dir (run as root, or pass --set referenceCatalog.hostPath=DIR)"
+  json_flat < "$_xd/manifest.json" > "$TMP/cseed.flat"
+  layer_rows "$TMP/cseed.flat" > "$TMP/cseed.rows"
+  _nl="$(grep -c . "$TMP/cseed.rows")"; _i=0
+  [ "$_nl" -gt 0 ] || die 3 "the reference catalog $CATALOG_PRESET lists no files"
+  # every layer: allowed name, well-formed digest and size, blob present and matching its digest; the layer of each name
+  : > "$TMP/cseed.layers"
+  while read -r _h _s _n; do
+    printf '%s' "$_n" | grep -Eq '^(tiles-[0-9]{2}\.tar|manifest\.json)$' || die 3 "bad file name in the reference catalog: $_n"
+    valid_digest "$_h" || die 3 "malformed digest for $_n in the reference catalog"
+    printf '%s' "$_s" | grep -Eq '^[0-9]+$' || die 3 "malformed size for $_n in the reference catalog"
+    _src="$(ag_blobdir "$_xd")/${_h#sha256:}"
+    [ -f "$_src" ] || die 3 "the reference catalog lacks $_n (download it again with --download-bundle $AIRGAP --catalog $CATALOG_PRESET)"
+    [ "$(sha256_of "$_src")" = "${_h#sha256:}" ] || die 3 "catalog file $_n does not match its digest in the pack manifest"
+    printf '%s %s\n' "$_n" "$_src" >> "$TMP/cseed.layers"
+  done < "$TMP/cseed.rows"
+  [ "$(cut -d' ' -f1 "$TMP/cseed.layers" | sort -u | wc -l)" = "$_nl" ] || die 3 "two files of the reference catalog share a name"
+  _pm="$(awk '$1 == "manifest.json" {print $2}' "$TMP/cseed.layers")"
+  [ -n "$_pm" ] || die 3 "the reference catalog has no manifest.json"
+  # the pack manifest: "<tile file> <sha256> <bundle NN>" per tile (bundle k = tiles 64k..64k+63). Leading zeros are stripped before
+  # the tile number becomes a number: busybox 1.35 awk (Debian 12) reads "0064" as octal 52.
+  json_flat < "$_pm" | awk -F'\t' '
+    $1 ~ /^tiles\/[0-9]+\/file$/ { split($1, a, "/"); f[a[2]] = $2 }
+    $1 ~ /^tiles\/[0-9]+\/sha256$/ { split($1, a, "/"); h[a[2]] = $2 }
+    END { for (i in f) if (f[i] ~ /^tile-[0-9][0-9][0-9][0-9]\.fits$/ && h[i] ~ /^[0-9a-f]+$/ && length(h[i]) == 64) { n = substr(f[i], 6, 4); sub(/^0+/, "", n); printf "%s %s %02d\n", f[i], h[i], int((n + 0) / 64) } else bad = 1
+            for (i in h) if (!(i in f)) bad = 1
+            if (bad) print "BAD" }' | sort > "$TMP/cseed.tiles"
+  [ -s "$TMP/cseed.tiles" ] && ! grep -q '^BAD' "$TMP/cseed.tiles" || die 3 "the reference catalog's manifest.json lists no tiles, or a malformed tile entry"
+  [ "$(cut -d' ' -f1 "$TMP/cseed.tiles" | sort -u | wc -l)" = "$(wc -l < "$TMP/cseed.tiles")" ] || die 3 "a tile is listed twice in the reference catalog's manifest.json"
+  cut -d' ' -f3 "$TMP/cseed.tiles" | sort -u | sed 's/^/tiles-/; s/$/.tar/' > "$TMP/cseed.need"
+  grep '^tiles-' "$TMP/cseed.layers" | cut -d' ' -f1 | sort > "$TMP/cseed.have"
+  [ "$(cat "$TMP/cseed.need")" = "$(cat "$TMP/cseed.have")" ] || die 3 "the bundles of the reference catalog are not exactly those holding the tiles its manifest.json lists"
+  _nt="$(wc -l < "$TMP/cseed.tiles")"
+  say "Seeding the $CATALOG_PRESET reference catalog ($_nt tiles in $(wc -l < "$TMP/cseed.need" | tr -d ' ') bundles) into $_dir"
+  while read -r _bt; do
+    _i=$((_i + 1)); _k="${_bt#tiles-}"; _k="${_k%.tar}"; _src="$(awk -v b="$_bt" '$1 == b {print $2}' "$TMP/cseed.layers")"
+    awk -v k="$_k" '$3 == k {print $1, $2}' "$TMP/cseed.tiles" > "$TMP/cseed.exp"
+    _ok=1; while read -r _f _th; do [ -f "$_dir/$_f" ] && [ "$(sha256_of "$_dir/$_f")" = "$_th" ] || { _ok=0; break; }; done < "$TMP/cseed.exp"
+    [ "$_ok" = 0 ] || continue
+    # members and their types before extracting: regular tile files, exactly this bundle's listed tiles
+    tar -tf "$_src" > "$TMP/cseed.tn" 2> "$TMP/cseed.te" && [ ! -s "$TMP/cseed.te" ] && tar -tvf "$_src" > "$TMP/cseed.tv" 2>/dev/null && cut -c1 "$TMP/cseed.tv" > "$TMP/cseed.tt" || die 3 "catalog bundle $_bt is not a readable tar (or has absolute or .. member names)"
+    { [ "$(wc -l < "$TMP/cseed.tn")" = "$(wc -l < "$TMP/cseed.tt")" ] && ! grep -qv '^-$' "$TMP/cseed.tt" && ! grep -q ' -> ' "$TMP/cseed.tv"; } || die 3 "catalog bundle $_bt has a member that is not a regular file"
+    [ "$(sort "$TMP/cseed.tn")" = "$(cut -d' ' -f1 "$TMP/cseed.exp" | sort)" ] || die 3 "catalog bundle $_bt does not hold exactly the tiles its manifest.json lists (or has members that are not tile-NNNN.fits)"
+    rm -rf "$_dir/.part/x-$_k"; mkdir "$_dir/.part/x-$_k" && tar -xf "$_src" -C "$_dir/.part/x-$_k" || die 2 "cannot unpack $_bt into $_dir"
+    while read -r _f _th; do
+      [ -f "$_dir/.part/x-$_k/$_f" ] && [ ! -L "$_dir/.part/x-$_k/$_f" ] && [ "$(ls -ld "$_dir/.part/x-$_k/$_f" | awk '{print $2}')" = 1 ] || { rm -rf "$_dir/.part/x-$_k"; die 3 "catalog tile $_f was not extracted as a plain file with a single link"; }
+      [ "$(sha256_of "$_dir/.part/x-$_k/$_f")" = "$_th" ] || { rm -rf "$_dir/.part/x-$_k"; die 3 "catalog tile $_f does not match its sha256 in the pack manifest"; }
+    done < "$TMP/cseed.exp"
+    while read -r _f _th; do
+      chmod 0644 "$_dir/.part/x-$_k/$_f" && mv "$_dir/.part/x-$_k/$_f" "$_dir/$_f" || die 2 "cannot write $_dir/$_f"
+    done < "$TMP/cseed.exp"
+    rm -rf "$_dir/.part/x-$_k"
+    [ $((_i % 8)) -ne 1 ] || say "  [$_i/$(wc -l < "$TMP/cseed.need" | tr -d ' ')] $_bt"
+  done < "$TMP/cseed.need"
+  # the pack manifest itself, then the marker (name + size per file)
+  if ! { [ -f "$_dir/manifest.json" ] && [ "$(sha256_of "$_dir/manifest.json")" = "$(sha256_of "$_pm")" ]; }; then
+    cp "$_pm" "$_dir/.part/manifest.json" && chmod 0644 "$_dir/.part/manifest.json" && mv "$_dir/.part/manifest.json" "$_dir/manifest.json" || die 2 "cannot write $_dir/manifest.json"
+  fi
+  { cut -d' ' -f1 "$TMP/cseed.tiles" | while read -r _f; do printf '%s %s\n' "$_f" "$(wc -c < "$_dir/$_f" | tr -d ' ')"; done
+    printf 'manifest.json %s\n' "$(wc -c < "$_dir/manifest.json" | tr -d ' ')"; } > "$TMP/cseed.marker"
+  cp "$TMP/cseed.marker" "$_dir/.part/.set-$_id.tmp" && chmod 0644 "$_dir/.part/.set-$_id.tmp" && mv "$_dir/.part/.set-$_id.tmp" "$_dir/.set-$_id" || die 2 "cannot write the set marker in $_dir"
+}
 ag_blobdir() { printf '%s/blobs/sha256' "$1"; }
 
 main() {
@@ -1960,6 +2120,7 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   [ -z "$INDEXES_SET" ] || [ -n "$DOWNLOAD_BUNDLE" ] || [ -n "$AIRGAP" ] || die 2 "--indexes goes with --download-bundle DIR (fetch the set) or --airgap DIR (seed it)"
+  [ -z "$CATALOG_PRESET" ] || [ -n "$DOWNLOAD_BUNDLE" ] || [ -n "$AIRGAP" ] || die 2 "--catalog goes with --download-bundle DIR (fetch the pack) or --airgap DIR (seed it)"
   [ -z "$DOWNLOAD_BUNDLE" ] || { download_bundle; exit 0; }
   [ -z "$AIRGAP" ] || airgap_prepare
   [ -z "$BOOTSTRAP" ] || bootstrap
@@ -1972,7 +2133,8 @@ main() {
   resolve_identity
   identity_facts
   ensure_identity_entrypoint
-  if [ -n "$AIRGAP" ] && [ -z "$DRY_RUN" ]; then airgap_import_images; airgap_seed_indexes; fi
+  if [ -n "$AIRGAP" ] && [ -z "$DRY_RUN" ]; then airgap_import_images; airgap_seed_indexes; airgap_seed_catalog; fi
+  [ -n "$AIRGAP" ] || online_catalog_pin
   fetch_chart
   run_helm
   [ -z "$DRY_RUN" ] || { say "dry run: nothing was installed"; exit 0; }

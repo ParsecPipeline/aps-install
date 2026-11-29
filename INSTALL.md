@@ -40,9 +40,11 @@ kubeconfig, writes only to a temporary directory it removes on exit, and runs `h
 | `--dry-run` | pass `--dry-run` to Helm: nothing is installed |
 | `--bootstrap`, `--k3s-version V` | install single-node k3s first on a bare host (next section) |
 | `--download-bundle DIR`, `--bundle-digest D`, `--indexes SET` | fetch a release's offline bundle (images, chart, helm, k3s, index files) into DIR as an OCI layout, with only curl and sha256sum; `--indexes wide|5200-lite|full` adds a larger astrometry index set (and, with `--airgap`, seeds it; its manifest digest must be pinned, `--indexes-digest D` for a set the script has no stamped digest for); the offline install itself is `--airgap`, see "Air-gapped and mirrored installs" |
+| `--catalog PRESET`, `--catalog-digest D` | the reference catalog (`bright`, `standard`, `deep`; see "Reference catalog"): with `--download-bundle` fetch that pack into DIR, with `--airgap` seed it onto this node; the pack's manifest digest must be pinned (stamped into release scripts, else `--catalog-digest`) |
 | `--airgap DIR`, `--registry HOST` | install from a downloaded bundle with no internet (see "Offline install from a bundle"); `--registry` pushes the images to your registry (needs skopeo) instead of importing them into k3s/microk8s |
 
 `uninstall.sh --help` lists `--release`, `--namespace`, `--context`, `--purge-data`, `--purge-crds`, `--purge-indexes`,
+`--purge-catalog`,
 `--index-image IMG` (the image of the purge pods when the release is already gone) and `--remove-k3s` (see Uninstalling).
 
 ## A bare Linux host with no Kubernetes: `--bootstrap`
@@ -304,6 +306,7 @@ refuses unless you pass `--yes` (or `APS_ASSUME_YES=1`).
 | `--purge-data` (`--purge`) | the volumes (every frame, user, run) **and** the Secret, always together |
 | `--purge-crds` | the `*.argoproj.io` CRDs (this deletes every Argo Workflow on the cluster) |
 | `--purge-indexes` | the index files on every node and the node label/annotation (a short pod per node) |
+| `--purge-catalog` | the node-local reference catalog (`referenceCatalog.hostPath`, every set and the `current` link) and its `aps/catalog-set` label and `aps/catalog-progress` annotation on every node that holds it (a short pod per node) |
 | `--remove-k3s` | the single-node k3s that `install.sh --bootstrap` installed, **last**, by running its `k3s-uninstall.sh` (root; opt-in). This deletes the whole cluster and everything stored in it whatever the other flags say; the node-local index directory `/var/lib/aps` lives outside k3s, so add `--purge-indexes` to remove it too |
 
 On a bootstrapped host: `curl -sfL .../uninstall.sh | sudo sh -s -- --remove-k3s --purge-indexes --yes`.
@@ -333,6 +336,7 @@ Pass overrides with `--set key=value` and/or `--values file.yaml` (repeatable; t
 | `identity.provisioner.enabled` | `false` | the opt-in user-provisioning machine user |
 | `idp.*` | | the Zitadel subchart (resources, replicas); the host keys under `idp.zitadel.configmapConfig` come from `identity-values.sh` |
 | `api.autoSolve`, `api.autoExtractMeta`, `api.autoRender` | `true` | process every upload automatically; `autoRender` renders its Library thumbnail (and the thumbnail of every stack/calibrate product). Tile pyramids are rendered on a frame's first view whatever this says |
+| `photometry.auto` | `true` | calibrate every frame that gets a supported (TAN / TAN-SIP) WCS - solved, embedded at upload, stack or calibrate product - with the photometry verb; `false` leaves it to runs you start yourself; also off when `referenceCatalog.enabled` is `false` |
 | `db.mode`, `objectStore.mode` | `incluster` | `external` for your own Postgres (needs pg_sphere) / S3 |
 | `secrets.existingSecret` | generated | bring your own credentials Secret |
 
@@ -457,6 +461,60 @@ Kubernetes RBAC cannot restrict a patch to the pod's own node or to one label; a
 follow-up (see the header of `templates/index-daemonset.yaml`). If you cannot accept this, set `plateSolve.enabled=false`, or pre-seed the
 indexes and the label yourself with `plateSolve.indexSource.mode=preSeeded`.
 
+The reference catalog fetcher (`referenceCatalog.enabled`, `templates/catalog-daemonset.yaml`) works the same way with its own
+ServiceAccount, the same `nodes: get, patch` ClusterRole and its own admission policy under the same `plateSolve.indexes.nodePolicy`
+switch: it may change only its own node, the `aps/catalog-set` label and the `aps/catalog-progress` annotation. It pulls the catalog
+OCI artifact with `wget` (48 tile bundles plus `manifest.json`), unpacks each bundle with a checked `tar` and verifies every tile against its sha256 in `manifest.json` before labelling the node.
+
+## Reference catalog
+
+Photometry compares your sources with a reference catalog of Gaia DR3 stars (with synthetic B V R I and SDSS g r i magnitudes), delivered as a
+node-local, digest-verified copy. Three presets, chosen with `referenceCatalog.preset` (default `standard`):
+
+| Preset | Stars down to | Size |
+|---|---|---|
+| `bright` | G <= 13 | TODO: measured at first build |
+| `standard` (default) | G <= 15 | 36.9 million stars, 2.6 GB |
+| `deep` | G <= 17 | 157.7 million stars, 11 GB |
+
+**Licence and attribution.** The catalog redistributes Gaia DR3 data, including Gaia DR3 synthetic photometry (GSPC), under
+[CC BY-SA 3.0 IGO](https://creativecommons.org/licenses/by-sa/3.0/igo/): credit and share-alike apply to the pack and to anything derived from it.
+Every pack's `manifest.json` carries `licence` and `attribution`, and the OCI artifact has the annotations `org.opencontainers.image.licenses` and
+`io.aps.catalog.attribution`. The credit text: "This work has made use of data from the European Space Agency (ESA) mission Gaia
+(https://www.cosmos.esa.int/gaia), processed by the Gaia Data Processing and Analysis Consortium (DPAC,
+https://www.cosmos.esa.int/web/gaia/dpac/consortium). Funding for the DPAC has been provided by national institutions, in particular the
+institutions participating in the Gaia Multilateral Agreement." Keep it when you publish results or share the pack.
+
+**Online.** Nothing to do: the catalog DaemonSet (`templates/catalog-daemonset.yaml`) pulls `ghcr.io/parsecpipeline/aps-catalog:<preset>`, verifies
+every file, switches `/var/lib/aps/refcat/current` to it and labels the node `aps/catalog-set=<id>`. A node without that label has no catalog.
+A release's `install.sh` pins the pack: unless you set `referenceCatalog.digest` (in a `-f` file or with `--set`), it passes the digest stamped
+for the effective preset, so every node pulls exactly the pack that release names. Without a stamped digest (a development copy, or a bare
+`helm install`) the digest stays empty and follows whatever the preset tag points to.
+
+The catalog is published with the first release that ships packs. Until then the fetcher finds no artifact: nodes show the annotation
+`aps/catalog-progress=catalog-not-published` and photometry reports "no reference catalog installed". Frames that recorded that stay uncalibrated
+until photometry is run again on them: select them in the Library and run Photometry (one run per frame).
+
+**Offline.** The pack is a separate artifact (format in `deploy/airgap/FORMAT.md`), downloaded next to the bundle, digest-verified and resumable:
+
+```sh
+sh install.sh --download-bundle ./aps-bundle --catalog standard           # connected machine; run it again to resume
+sudo sh install.sh --airgap ./aps-bundle --catalog standard --domain aps.example.org --yes
+```
+
+Every `--airgap` install sets `referenceCatalog.source=preSeeded` (unless you set it), with or without `--catalog`: the catalog fetcher then
+never contacts a registry (its NetworkPolicy allows only DNS and the API server) and only verifies, activates and labels a set already on the
+node, re-checking with backoff (annotation `aps/catalog-progress=preseeded-missing...` while nothing is there), so a set copied in later is picked up
+without a restart. With no digest pinned it uses the set `<hostPath>/current` points at.
+
+`--airgap ... --catalog PRESET` checks the pack against its pinned digest, writes it into the node's catalog directory
+(`referenceCatalog.hostPath`) in the layout the DaemonSet keeps, and sets `referenceCatalog.preset` and `referenceCatalog.digest`. The DaemonSet
+then finds the set intact on disk, activates it and labels the node without any network access. A pack the script has no stamped digest for is refused
+unless you pass `--catalog-digest sha256:...` (the digest `deploy/airgap/publish-catalog.sh` printed). An `--airgap` install without `--catalog`
+warns that no catalog is seeded (photometry reports "no reference catalog installed" until one is). On a multi-node cluster seed each node (or let the nodes pull from a registry you mirror the artifact to).
+
+**Disabled.** With `referenceCatalog.enabled=false` nothing is fetched or seeded and nothing is queued automatically; a photometry run started by hand reports "no reference catalog installed".
+
 ## Plans and quotas
 
 By default every account is on the built-in `unlimited` plan and nothing is refused. To cap accounts, define plans in values
@@ -564,7 +622,7 @@ no digest for (a development copy, a set published after the release) is refused
 #### What is verified, and what is not
 
 - The bundle: its root digest is stamped into the release's `install.sh`; every blob must hash to its name. Download and install both check it.
-- The index sets: as above, through the stamped (or given) manifest digest.
+- The index sets and the reference catalog packs: as above, through the stamped (or given) manifest digest.
 - k3s: the binary and image tarball against the checksums pinned in the script.
 - Not verified: the `install.sh` you start with (fetch it over TLS from the release you trust, or check its published checksum), and the host's own
   OS. The downloader speaks TLS to the registry with certificate verification always on; nothing is stored in `~/.docker` or any credential file.
