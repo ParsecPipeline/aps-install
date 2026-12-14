@@ -18,7 +18,7 @@
 # Defaults rewritten at publish time by deploy/ci/package-chart.sh (aps_stamp_defaults); the committed values are the
 # "latest published chart" defaults.
 DEFAULT_CHART_URL="oci://ghcr.io/parsecpipeline/charts/aps" # @chart-url
-DEFAULT_VERSION="0.11.0" # @version
+DEFAULT_VERSION="0.12.0" # @version
 BRAND_NAME="Astro Pixel Platform" # @brand-name (generated from brand.yaml by deploy/helm/sync-brand.sh; this script is published alone)
 
 # --bootstrap (opt-in): single-node k3s. The pinned version, and the sha256 of the official installer script AT THAT
@@ -314,6 +314,11 @@ use_k3s_kubeconfig() {
   case ":$PATH:" in *:/usr/local/bin:*) ;; *) PATH="$PATH:/usr/local/bin"; export PATH ;; esac
 }
 
+# k3s's bundled kubectl finds k3s's kubeconfig on its own, a separately installed or downloaded helm does not: with no
+# KUBECONFIG, no ~/.kube/config and no --context, a readable k3s kubeconfig is the cluster both of them must use.
+k3s_kubeconfig_implied() { [ -z "${KUBECONFIG:-}" ] && [ -z "$CTX" ] && [ ! -f "$HOME/.kube/config" ] && [ -r "$K3S_KUBECONFIG" ]; }
+adopt_k3s_kubeconfig() { if k3s_kubeconfig_implied; then use_k3s_kubeconfig; fi; }
+
 # poll_until SECONDS CMD...: run CMD every $POLL seconds until it succeeds (0) or SECONDS elapsed (1).
 poll_until() {
   _pu_end=$(( $(date +%s) + $1 )); shift
@@ -335,6 +340,63 @@ check_ports_free() {
   [ -z "$_busy" ] || die 2 "ports 80/443 are already in use on this host (listening: $_busy). k3s's Traefik ingress needs them. Stop whatever listens there (a web server, another cluster's ingress) and re-run --bootstrap."
 }
 
+# ---------------------------------------------------------------- AppArmor stacking check (k3s#15079)
+# On kernels with kernel.apparmor_restrict_unprivileged_unconfined=1 (Ubuntu 26.04) runc's profile switch is a stack, so
+# container processes carry the label "cri-containerd.apparmor.d//&unconfined". The default profile containerd generates
+# (containerd < 2.3.8, so every k3s release so far) does not let them signal each other: postgres's entrypoint cannot stop
+# its temporary server and the install never becomes ready. Host security policy is the operator's call, so the installer
+# only detects this and stops with the way out (docs/install.md, "AppArmor").
+AA_NAME="cri-containerd.apparmor.d"
+AA_DIR="${APS_APPARMOR_DIR:-/etc/apparmor.d}"                       # test seams: APS_APPARMOR_DIR, _SYSCTL, _SYS, _PARSER
+AA_SYSCTL="${APS_APPARMOR_SYSCTL:-/proc/sys/kernel/apparmor_restrict_unprivileged_unconfined}"
+AA_SYS="${APS_APPARMOR_SYS:-/sys/kernel/security/apparmor}"
+AA_PARSER="${APS_APPARMOR_PARSER:-apparmor_parser}"
+
+# True on a Linux host with AppArmor enabled, apparmor_parser available and the restrict-unconfined sysctl on.
+apparmor_stacking_affected() {
+  [ "$(uname -s)" = Linux ] || return 1
+  [ -d "$AA_SYS" ] || return 1
+  command -v "$AA_PARSER" >/dev/null 2>&1 || return 1
+  [ "$(cat "$AA_SYSCTL" 2>/dev/null </dev/null)" = 1 ]
+}
+
+# True when $AA_DIR/cri-containerd.apparmor.d carries the fixed rule (the stacked-label peer).
+apparmor_fixed_profile_present() {
+  grep -qF '//&unconfined' "$AA_DIR/$AA_NAME" 2>/dev/null
+}
+
+# Stop (exit 2) on an affected host without the fixed profile; APS_SKIP_APPARMOR_CHECK=1 skips it.
+apparmor_stacking_check() {
+  [ -z "${APS_SKIP_APPARMOR_CHECK:-}" ] || return 0
+  apparmor_stacking_affected || return 0
+  ! apparmor_fixed_profile_present || return 0
+  die 2 "AppArmor: this kernel stacks container profiles (kernel.apparmor_restrict_unprivileged_unconfined=1, Ubuntu 26.04), and k3s's containerd (< 2.3.8) then blocks signals between processes of one container. Postgres never becomes ready and the install would hang.
+This installer does not change host security policy. Pick one, then re-run:
+  1. Install containerd's fixed default profile as $AA_DIR/$AA_NAME and load it with 'apparmor_parser -r' (the file and the commands are in docs/install.md, \"AppArmor\"). Keeps the hardening.
+  2. Or set kernel.apparmor_restrict_unprivileged_unconfined=0. This weakens the host's hardening for every program.
+Already handled it another way (for example a custom runc profile)? Re-run with APS_SKIP_APPARMOR_CHECK=1.
+Background: https://github.com/k3s-io/k3s/issues/15079"
+}
+
+# Same check, only when this host is k3s-like (an existing cluster elsewhere has its own runtime and is none of our business).
+apparmor_stacking_check_k3s_like() {
+  [ -r "$K3S_KUBECONFIG" ] || command -v k3s >/dev/null 2>&1 || return 0
+  apparmor_stacking_check
+}
+
+# k3s starts its bundled Traefik the moment it starts, with Traefik's defaults (version check and anonymous usage stats
+# on, both phone home). Drop a HelmChartConfig into k3s's auto-deploy directory BEFORE k3s starts so the first pod already
+# has them off. An existing file there is the user's: left alone.
+K3S_TC_MARK="# managed-by: aps-install (the installer rewrites this file when it merges settings into k3s's bundled Traefik)"
+k3s_preseed_traefik() {
+  _md="${APS_K3S_MANIFESTS_DIR:-/var/lib/rancher/k3s/server/manifests}"
+  [ ! -e "$_md/traefik-config.yaml" ] || return 0
+  (umask 077; mkdir -p "$_md") || die 2 "cannot create $_md"
+  (umask 077; printf '%s\napiVersion: helm.cattle.io/v1\nkind: HelmChartConfig\nmetadata:\n  name: traefik\n  namespace: kube-system\nspec:\n  valuesContent: |-\n    global:\n      checkNewVersion: false\n      sendAnonymousUsage: false\n' "$K3S_TC_MARK" > "$_md/traefik-config.yaml") \
+    || die 2 "cannot write $_md/traefik-config.yaml"
+  say "k3s's bundled Traefik: version check and anonymous usage stats are switched off ($_md/traefik-config.yaml)"
+}
+
 install_k3s() {
   _v="${K3S_VERSION:-$PINNED_K3S_VERSION}"
   _want="${APS_K3S_INSTALL_SHA256:-}"
@@ -351,18 +413,22 @@ install_k3s() {
   [ "$(sha256_of "$TMP/k3s-install.sh")" = "$_want" ] \
     || die 2 "checksum mismatch for the downloaded k3s installer; refusing to run it"
   # The Traefik that k3s bundles is the ingress (see docs/install.md); nothing else is changed from the defaults.
+  k3s_preseed_traefik
   INSTALL_K3S_VERSION="$_v" sh "$TMP/k3s-install.sh" </dev/null \
     || die 2 "the k3s installer failed (see its output above). Nothing else was installed; fix the cause and re-run, or remove a half-installed k3s with k3s-uninstall.sh"
 }
 
 bootstrap() {
-  if cluster_reachable; then
+  # An installed k3s that only its own kubectl can see takes the existing-k3s path below (helm needs its kubeconfig).
+  if ! k3s_kubeconfig_implied && cluster_reachable; then
     say "--bootstrap: a Kubernetes cluster is already reachable (context $(kubectl config current-context 2>/dev/null </dev/null || echo '?')); not installing k3s"
+    apparmor_stacking_check_k3s_like
     return 0
   fi
   # A k3s that is already installed (an earlier --bootstrap): use its kubeconfig, never reinstall over it.
   if [ -r "$K3S_KUBECONFIG" ] || command -v k3s >/dev/null 2>&1; then
     use_k3s_kubeconfig
+    apparmor_stacking_check
     say "--bootstrap: k3s is already installed on this host; waiting for its API (not reinstalling)"
     poll_until "$BOOT_WAIT" cluster_reachable \
       || die 2 "k3s is installed but its API did not answer within ${BOOT_WAIT}s (kubeconfig $K3S_KUBECONFIG). Start it (systemctl start k3s) or look at: journalctl -u k3s. --bootstrap does not reinstall over an existing k3s."
@@ -370,6 +436,7 @@ bootstrap() {
   else
     [ "$(uname -s)" = Linux ] || die 2 "--bootstrap installs k3s and only supports Linux hosts (this is $(uname -s)). Use any existing Kubernetes cluster instead."
     [ "${APS_TEST_UID:-$(id -u)}" = 0 ] || die 2 "--bootstrap installs k3s system-wide and needs root. Re-run as root, for example: curl -sfL <url>/install.sh | sudo sh -s -- --bootstrap [flags]"
+    apparmor_stacking_check
     check_ports_free
     _arch="$(uname -m)"
     case "$_arch" in x86_64|amd64) ;; *) warn "this host is $_arch: the published images are linux/amd64 only, pods will not start here." ;; esac
@@ -421,6 +488,7 @@ confirm() {
 }
 
 preflight() {
+  adopt_k3s_kubeconfig
   command -v kubectl >/dev/null 2>&1 || die 2 "kubectl was not found on PATH. Install kubectl (https://kubernetes.io/docs/tasks/tools/) and point it at your cluster."
 
   CUR_CTX="${CTX:-$(kubectl config current-context 2>/dev/null </dev/null)}"
@@ -535,7 +603,7 @@ security_values() {
   mk_tmp
   SEC_VALUES="$TMP/security.yaml"
   {
-    printf 'argo-workflows:\n  controller:\n    extraArgs: ["--managed-namespace", "%s"]\n  server:\n    extraArgs: ["--managed-namespace", "%s"]\n' "$_work" "$_work"
+    printf 'argo-workflows:\n  controller:\n    extraArgs: ["--managed-namespace", "%s", "--qps", "100", "--burst", "200"]\n  server:\n    extraArgs: ["--managed-namespace", "%s"]\n' "$_work" "$_work"
     # A selector the user wrote is theirs: a merged map would AND both, so none is generated then.
     _usel=""
     printf '%s' "$HELM_USER" | grep -q 'networkPolicy.ingressController' && _usel=1
@@ -985,7 +1053,27 @@ tf_add_helm() {
 tf_is_k3s() {
   [ "$TF_NS/$TF_NAME" = kube-system/traefik ] && kc -n kube-system get helmchart.helm.cattle.io traefik -o name >/dev/null 2>&1
 }
+# tf_add_global FILE: make sure FILE (HelmChartConfig values) has global.checkNewVersion/sendAnonymousUsage; user-set keys stay.
+tf_add_global() {
+  _gf="$1"
+  if ! grep -Eq '^global:' "$_gf"; then
+    printf 'global:\n  checkNewVersion: false\n  sendAnonymousUsage: false\n' >> "$_gf"; return 0
+  fi
+  grep -Eq '^global:[[:space:]]*$' "$_gf" || return 0   # inline `global:` form: left as the user wrote it
+  for _k in checkNewVersion sendAnonymousUsage; do
+    awk -v k="$_k" '
+      /^global:[ \t]*$/ { ing = 1; print; next }
+      ing && /^[^ \t#]/ { ing = 0 }
+      ing && $0 ~ "^[ \t]+" k ":" { have = 1 }
+      { print } END { exit have ? 0 : 1 }' "$_gf" > /dev/null && continue
+    sed "/^global:[[:space:]]*\$/a\\
+  $_k: false" "$_gf" > "$_gf.new" && mv "$_gf.new" "$_gf"
+  done
+  return 0
+}
+# tf_add_k3s [global]: the HelmChartConfig merge. With "global" only the version-check / usage-stats keys are ensured (no ports).
 tf_add_k3s() {
+  _gonly="${1:-}"
   _cur="$(kc -n kube-system get helmchartconfig.helm.cattle.io traefik -o 'jsonpath={.spec.valuesContent}' 2>/dev/null)" || _cur=""
   mk_tmp
   _ind=2
@@ -997,38 +1085,73 @@ tf_add_k3s() {
     printf '%s%s:\n%s  port: %s\n%s  exposedPort: %s\n%s  protocol: TCP\n' "$_sp" "$ID_EP" "$_sp" "$ID_CPORT" "$_sp" "$ID_OWNPORT" "$_sp"
     if [ "$_maj" -ge 34 ]; then printf '%s  expose:\n%s    default: true\n' "$_sp" "$_sp"; else printf '%s  expose: true\n' "$_sp"; fi
   } > "$TMP/hcc-block.yaml"
-  if printf '%s\n' "$_cur" | grep -Eq "^[[:space:]]+$ID_EP:[[:space:]]*\$"; then
-    say "Traefik: the HelmChartConfig kube-system/traefik already defines ports.$ID_EP; waiting for k3s to roll it out"
-    [ -n "$DRY_RUN" ] || tf_wait_applied
-    return 0
+  # Our own manifest file (pre-seeded before k3s started) is the one source of truth: k3s re-applies it on restart.
+  _mf="${APS_K3S_MANIFESTS_DIR:-/var/lib/rancher/k3s/server/manifests}/traefik-config.yaml"
+  _own=""; [ -f "$_mf" ] && [ "$(head -n 1 "$_mf")" = "$K3S_TC_MARK" ] && _own=1
+  if [ -z "$_cur" ] && [ -n "$_own" ]; then   # k3s has not applied the file yet: its values are the current ones
+    _cur="$(sed -n '/^  valuesContent:/,$p' "$_mf" | sed 1d | sed 's/^    //')"
   fi
-  if [ -z "$_cur" ]; then { printf 'ports:\n'; cat "$TMP/hcc-block.yaml"; } > "$TMP/hcc-values.yaml"
+  if [ -n "$_gonly" ] || printf '%s\n' "$_cur" | grep -Eq "^[[:space:]]+$ID_EP:[[:space:]]*\$"; then
+    printf '%s\n' "$_cur" > "$TMP/hcc-values.yaml"
+  elif [ -z "$_cur" ]; then { printf 'ports:\n'; cat "$TMP/hcc-block.yaml"; } > "$TMP/hcc-values.yaml"
   elif printf '%s\n' "$_cur" | grep -Eq '^ports:[[:space:]]*$'; then
     printf '%s\n' "$_cur" | sed "/^ports:[[:space:]]*\$/r $TMP/hcc-block.yaml" > "$TMP/hcc-values.yaml"
   elif printf '%s\n' "$_cur" | grep -Eq '^ports:'; then
     return 1   # `ports:` in flow style or inline: not merged blindly
   else { printf '%s\n' "$_cur"; printf 'ports:\n'; cat "$TMP/hcc-block.yaml"; } > "$TMP/hcc-values.yaml"
   fi
+  tf_add_global "$TMP/hcc-values.yaml" || return 1
+  printf '%s\n' "$_cur" > "$TMP/hcc-cur.yaml"
+  if [ "$(cat "$TMP/hcc-cur.yaml")" = "$(cat "$TMP/hcc-values.yaml")" ]; then
+    [ -z "$_gonly" ] || return 0
+    say "Traefik: the HelmChartConfig kube-system/traefik already defines ports.$ID_EP; waiting for k3s to roll it out"
+    [ -n "$DRY_RUN" ] || tf_wait_applied
+    return 0
+  fi
   {
+    [ -z "$_own" ] || printf '%s\n' "$K3S_TC_MARK"
     printf 'apiVersion: helm.cattle.io/v1\nkind: HelmChartConfig\nmetadata:\n  name: traefik\n  namespace: kube-system\nspec:\n  valuesContent: |2-\n'
     sed 's/^/    /' "$TMP/hcc-values.yaml"
   } > "$TMP/hcc.yaml"
-  say "Traefik: adding the \"$ID_EP\" entrypoint (:$ID_CPORT, public port $ID_OWNPORT) to k3s's bundled Traefik through the HelmChartConfig kube-system/traefik$([ -z "$_cur" ] || printf ' (merged into yours)'). Use --no-traefik-changes to be told instead."
+  if [ -n "$_gonly" ]; then
+    say "Traefik: turning off Traefik's version check and usage stats in k3s's bundled Traefik through the HelmChartConfig kube-system/traefik$([ -z "$_cur" ] || printf ' (merged into yours)'). Use --no-traefik-changes to leave them."
+  else
+    say "Traefik: adding the \"$ID_EP\" entrypoint (:$ID_CPORT, public port $ID_OWNPORT) to k3s's bundled Traefik through the HelmChartConfig kube-system/traefik$([ -z "$_cur" ] || printf ' (merged into yours)'). Use --no-traefik-changes to be told instead."
+  fi
   [ -z "$DRY_RUN" ] || { say "dry run: Traefik is not changed"; return 0; }
-  kc apply -f "$TMP/hcc.yaml" >&2 || die 3 "could not apply the HelmChartConfig kube-system/traefik; nothing of this release was installed"
+  if [ -n "$_own" ]; then   # k3s's deploy controller picks the changed file up (and keeps it on restart)
+    (umask 077; cp "$TMP/hcc.yaml" "$_mf.aps-new") && mv "$_mf.aps-new" "$_mf" || die 3 "could not write $_mf; nothing of this release was installed"
+  else
+    kc apply -f "$TMP/hcc.yaml" >&2 || die 3 "could not apply the HelmChartConfig kube-system/traefik; nothing of this release was installed"
+  fi
+  if [ -n "$_gonly" ]; then
+    kc -n "$TF_NS" rollout status "$TF_RES" --timeout "$TIMEOUT" >&2 \
+      || die 4 "$TF_RES did not finish rolling out within $TIMEOUT. Look at: kubectl -n $TF_NS get pods -l app.kubernetes.io/name=traefik"
+    return 0
+  fi
   tf_wait_applied
 }
 
 ensure_identity_entrypoint() {
-  [ "$IDENTITY_CHECK" = 1 ] && [ -n "$ID_OWNPORT" ] && [ "$TRAEFIK_REUSED" = 1 ] || return 0
+  [ "$TRAEFIK_REUSED" = 1 ] || return 0
+  _wantid=""; [ "$IDENTITY_CHECK" = 1 ] && [ -n "$ID_OWNPORT" ] && _wantid=1
   if [ -z "$TRAEFIK_CTL" ] || ! tf_load "${TRAEFIK_CTL%%/*}" "${TRAEFIK_CTL#*/}"; then
-    warn "traefik.install=false but no Traefik controller was found; cannot check for the \"$ID_EP\" entrypoint (port $ID_OWNPORT)"
+    [ -z "$_wantid" ] || warn "traefik.install=false but no Traefik controller was found; cannot check for the \"$ID_EP\" entrypoint (port $ID_OWNPORT)"
     return 0
   fi
+  if tf_is_k3s; then
+    if [ -n "$NO_TRAEFIK_CHANGES" ]; then
+      say "Traefik: --no-traefik-changes: k3s's bundled Traefik version check and usage stats are left as the cluster has them"
+    elif [ -z "$_wantid" ]; then
+      tf_add_k3s global || true
+    fi
+  fi
+  [ -n "$_wantid" ] || return 0
   _have="$(tf_cport "$ID_EP")"
   if [ -n "$_have" ]; then
     if [ "$_have" = "$ID_CPORT" ] || [ "$_have" = "$ID_OWNPORT" ]; then
       say "Traefik: $TF_NS/$TF_NAME already has the \"$ID_EP\" entrypoint on :$_have; nothing to change"
+      if [ -z "$NO_TRAEFIK_CHANGES" ] && tf_is_k3s; then tf_add_k3s global || true; fi
       return 0
     fi
     die 2 "Traefik $TF_NS/$TF_NAME already has an entrypoint named \"$ID_EP\" but on port $_have, not the $ID_CPORT that identity.host=$IDNAME:$ID_OWNPORT maps to. Use --set identity.host=$IDNAME:$_have, or rename the entrypoint the chart uses with --set traefik.entryPoints.identity=<name>."
@@ -1481,7 +1604,7 @@ jget() { awk -F'\t' -v p="$2" '$1 == p { print $2; exit }' "$1"; }
 jcount() { awk -F'\t' -v p="$1" 'BEGIN { m = -1 } index($1, p) == 1 { split(substr($1, length(p) + 1), a, "/"); if (a[1] + 0 > m) m = a[1] + 0 } END { print m + 1 }' "$2"; }
 
 # The root digest of this release's offline bundle, stamped at publish time (deploy/airgap/publish-bundle.sh).
-BUNDLE_DIGEST_STAMPED="sha256:e73da42d2e5f3f5bf734a590a67db52ee3cc896149096427e166146f79911365" # @bundle-digest
+BUNDLE_DIGEST_STAMPED="sha256:0689a41f8d7c15e53297adb35e2b6a3978cb810c305c80659831c3bcf9417713" # @bundle-digest
 # The manifest digests of the published astrometry index sets ("SET=sha256:... SET=sha256:..."), stamped at release time from
 # deploy/airgap/index-sets.lock. A set is never read by tag alone: its manifest must match this list or --indexes-digest.
 INDEX_SET_DIGESTS_STAMPED="wide=sha256:f2567eedf4b6d4d1ce614a091cbcec98b0a999cd2b1bd5445de5a4dcdd8d267e" # @index-set-digests
@@ -1915,6 +2038,7 @@ airgap_install_k3s() {
   mkdir -p "$_bd" "$_id" || die 2 "cannot create $_bd or $_id"
   cp "$_kb" "$_bd/k3s.aps-new" && chmod 0755 "$_bd/k3s.aps-new" && mv "$_bd/k3s.aps-new" "$_bd/k3s" || die 2 "cannot install the k3s binary into $_bd"
   cp "$_ki" "$_id/k3s-airgap-images-amd64.tar.zst" || die 2 "cannot place the k3s airgap images in $_id"
+  k3s_preseed_traefik
   INSTALL_K3S_SKIP_DOWNLOAD=true INSTALL_K3S_VERSION="$_v" INSTALL_K3S_BIN_DIR="$_bd" sh "$_ks" </dev/null \
     || die 2 "the k3s installer failed (see its output above). Nothing else was installed; fix the cause and re-run, or remove a half-installed k3s with k3s-uninstall.sh"
 }
@@ -2123,7 +2247,7 @@ main() {
   [ -z "$CATALOG_PRESET" ] || [ -n "$DOWNLOAD_BUNDLE" ] || [ -n "$AIRGAP" ] || die 2 "--catalog goes with --download-bundle DIR (fetch the pack) or --airgap DIR (seed it)"
   [ -z "$DOWNLOAD_BUNDLE" ] || { download_bundle; exit 0; }
   [ -z "$AIRGAP" ] || airgap_prepare
-  [ -z "$BOOTSTRAP" ] || bootstrap
+  if [ -n "$BOOTSTRAP" ]; then bootstrap; else apparmor_stacking_check_k3s_like; fi
   preflight
   resolve_traefik
   security_values

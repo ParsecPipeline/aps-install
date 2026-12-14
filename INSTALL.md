@@ -151,6 +151,8 @@ that port, the issuer is `<scheme>://aps.example.org:8443`, and Traefik needs an
     repositories; `APS_TRAEFIK_CHART_REPO` points at a mirror.
   - **k3s's bundled Traefik**: a `HelmChartConfig` named `traefik` in `kube-system`. An existing one is merged (the `identity` block goes under its
     `ports:`; other keys and fields stay); if its `ports:` is written inline (`ports: {...}`) the installer stops and tells you instead.
+    The same config switches off that Traefik's version check and anonymous usage stats (`global.checkNewVersion` / `global.sendAnonymousUsage` false; your own values for them stay, `--no-traefik-changes` leaves them as they are), and a k3s the installer bootstraps gets it before k3s first starts, so the first Traefik pod never phones home.
+    That pre-seed happens only when the installer bootstraps k3s itself (`--bootstrap`, including the offline bundle); `--no-traefik-changes` does not stop it, since it only covers a Traefik you already had, and a custom k3s `data-dir` in `/etc/rancher/k3s/config.yaml` is not supported for it (the file goes to `/var/lib/rancher/k3s/server/manifests/`). The file carries a header comment marking it as the installer's, and later changes are merged into it rather than applied with `kubectl`, so a k3s restart keeps them.
   - **Anything else**: the installer stops before installing (exit 2) with the exact change: the argument `--entryPoints.identity.address=:<port>/tcp` and the port to publish.
   - `--no-traefik-changes` turns the first two into that same error.
 - The public port must be reachable by browsers; on a host behind a TLS proxy see the next paragraph. Ports below 1024 use container port `10000 + port`.
@@ -335,8 +337,8 @@ Pass overrides with `--set key=value` and/or `--values file.yaml` (repeatable; t
 | `identity.accessTokenSeconds`, `identity.sessionTTL` | `300`, `720h` | access-token lifetime (revocation latency) and browser session lifetime |
 | `identity.provisioner.enabled` | `false` | the opt-in user-provisioning machine user |
 | `idp.*` | | the Zitadel subchart (resources, replicas); the host keys under `idp.zitadel.configmapConfig` come from `identity-values.sh` |
-| `api.autoSolve`, `api.autoExtractMeta`, `api.autoRender` | `true` | process every upload automatically; `autoRender` renders its Library thumbnail (and the thumbnail of every stack/calibrate product). Tile pyramids are rendered on a frame's first view whatever this says |
-| `photometry.auto` | `true` | calibrate every frame that gets a supported (TAN / TAN-SIP) WCS - solved, embedded at upload, stack or calibrate product - with the photometry verb; `false` leaves it to runs you start yourself; also off when `referenceCatalog.enabled` is `false` |
+| `api.autoSolve`, `api.autoExtractMeta`, `api.autoRender` | `true` | process every upload automatically (built-in triggers each owner gets, pausable on the Triggers page; a setting turned on later applies from the owner's next upload, without backfill; an upload made with `process=false` is never processed); `autoRender` renders its Library thumbnail (and the thumbnail of every stack/calibrate product). Tile pyramids are rendered on a frame's first view whatever this says |
+| `photometry.auto` | `true` | calibrate every frame that gets a supported (TAN / TAN-SIP) WCS with the photometry verb, once per frame (an upload after our own solve, or on its embedded WCS when `autoSolve` is off; a stack or calibrate product on its own WCS; the built-in `photometry` and `product-photometry` triggers); `false` leaves it to runs you start yourself; also off when `referenceCatalog.enabled` is `false` |
 | `db.mode`, `objectStore.mode` | `incluster` | `external` for your own Postgres (needs pg_sphere) / S3 |
 | `secrets.existingSecret` | generated | bring your own credentials Secret |
 
@@ -551,6 +553,101 @@ external identity provider also pass `observability.bundled.grafana.oidc.*`. A c
 | `helm` fails: `idp.zitadel.configmapConfig.ExternalDomain is ... but the identity host is ...` | the host values disagree: regenerate them with `deploy/helm/identity-values.sh` (or let `install.sh` do it). |
 | `helm upgrade` fails on Zitadel's `init`/`setup` Job ("field is immutable") | delete the two finished Jobs first (`kubectl -n aps delete job aps-zitadel-init aps-zitadel-setup`); `install.sh` does this for you. |
 | `install.sh` hangs waiting for the Traefik Service | a `LoadBalancer` Service on a cluster without a load balancer never gets an address: `--set traefikController.service.spec.type=NodePort` (and re-run), or install a load balancer. |
+| Postgres (`aps-postgres-0`) never becomes ready, its log shows it stuck in recovery, or `pg_ctl` fails with "Permission denied"; the install never finishes (Ubuntu 26.04, k3s) | see "AppArmor: signals blocked inside containers (Ubuntu 26.04)" below. |
+
+### AppArmor: signals blocked inside containers (Ubuntu 26.04)
+
+Symptom: on Ubuntu 26.04 with k3s the install never becomes ready. Postgres's entrypoint cannot stop its temporary server
+(`pg_ctl` stop: "Permission denied"), so postgres stays in recovery mode and every pod that depends on it waits. `dmesg` shows
+
+    apparmor="DENIED" operation="signal" profile="cri-containerd.apparmor.d" ... peer="cri-containerd.apparmor.d//&unconfined"
+
+Cause: that kernel sets `kernel.apparmor_restrict_unprivileged_unconfined=1`, which turns runc's profile switch into a stack, so container
+processes carry the label `cri-containerd.apparmor.d//&unconfined`. The default profile that containerd generates only lets
+`cri-containerd.apparmor.d` signal and ptrace itself, so processes inside one container cannot signal each other. containerd fixed it
+(containerd#14487, in 2.3.8 and 2.4.3), but no k3s release ships that yet (k3s#15079; k3s v1.34.13+k3s1 has containerd 2.3.7).
+
+What `install.sh` does: it never changes host security policy, which is the operator's call. On a host where AppArmor is enabled,
+`apparmor_parser` is present, that sysctl is `1`, and `/etc/apparmor.d/cri-containerd.apparmor.d` is missing or lacks the fixed rule
+(`//&unconfined`), it stops with exit code 2 before installing or using k3s (with `--bootstrap`, with `--airgap`, and on an existing
+k3s host), and prints these two options. A cluster that is not k3s on this host (no k3s kubeconfig, no `k3s` binary) is not checked.
+
+Option 1, keep the hardening (as root): install containerd's fixed default profile. containerd generates its profile only when none of that
+name is loaded, so this one is used; `apparmor.service` loads it again at every boot.
+
+```sh
+sudo tee /etc/apparmor.d/cri-containerd.apparmor.d >/dev/null <<'EOF'
+# containerd's default profile with the stacking fix (containerd#14487), rendered from containerd v2.3.8 contrib/apparmor/template.go
+# (AppArmor 3+, abi 3.0, daemon profile unconfined); remove once k3s ships containerd >= 2.3.8 (k3s#15079).
+abi <abi/3.0>,
+
+#include <tunables/global>
+
+profile cri-containerd.apparmor.d flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  # Disallow AF_ALG (Linux kernel crypto API); see https://copy.fail/
+  deny network alg,
+  # Disallow AF_VSOCK to prevent host/guest communication.
+  deny network vsock,
+  capability,
+  file,
+  umount,
+  # Host (privileged) processes may send signals to container processes.
+  signal (receive) peer=unconfined,
+  # runc may send signals to container processes.
+  signal (receive) peer=runc,
+  # crun may send signals to container processes.
+  signal (receive) peer=crun,
+  # Manager may send signals to container processes.
+  signal (receive) peer=unconfined,
+  # Container processes may send signals amongst themselves.
+  signal (send,receive) peer=cri-containerd.apparmor.d,
+  # With kernel.apparmor_restrict_unprivileged_unconfined=1, an unprivileged
+  # profile change is converted to stacking, producing "cri-containerd.apparmor.d//&unconfined".
+  # Allow signals to peers with this stacked label as well.
+  signal (send,receive) peer=cri-containerd.apparmor.d//&unconfined,
+
+  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
+  # deny write to files not in /proc/<number>/** or /proc/sys/**
+  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  deny mount,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  # allow processes within the container to trace each other,
+  # provided all other LSM and yama setting allow it.
+  ptrace (trace,tracedby,read,readby) peer=cri-containerd.apparmor.d,
+  # Same stacked-label peer as the signal rule above.
+  ptrace (trace,tracedby,read,readby) peer=cri-containerd.apparmor.d//&unconfined,
+}
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/cri-containerd.apparmor.d
+```
+
+Then restart the affected pods (`kubectl -n aps rollout restart deploy,statefulset`), because running containers keep the old profile until
+they are recreated, and re-run the installer. k3s itself need not be restarted. The same text is containerd v2.3.8
+`contrib/apparmor/template.go` rendered for AppArmor 3+.
+
+Option 2: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_unconfined=0` (persist it in `/etc/sysctl.d/`). That also fixes it, but it
+weakens the host's hardening for every program, not only containers, so option 1 is preferred.
+
+Already handled it differently (for example a custom runc profile)? Re-run with `APS_SKIP_APPARMOR_CHECK=1` to skip the check.
+
+Remove the profile once the k3s you run bundles containerd 2.3.8 or newer: delete the file and `sudo apparmor_parser -R` it.
 
 ## Existing index directories
 
