@@ -27,7 +27,8 @@ kubeconfig, writes only to a temporary directory it removes on exit, and runs `h
 |---|---|
 | `--namespace NS`, `--release NAME` | where and under which name the release lives (default `aps` / `aps`) |
 | `--values FILE`, `--set K=V` | Helm values, repeatable, applied in the order given |
-| `--chart DIR\|TGZ`, `--chart-url URL`, `--version V` | install a local or downloaded chart instead of the published OCI chart |
+| `--chart DIR\|TGZ`, `--chart-url URL`, `--version V` | install a local or downloaded chart instead of the published OCI chart; a downloaded chart must be `https://` (or `http://` with `--plain-http`) and is checked against its `.sha256` sibling |
+| `--chart-sha256 HEX` | pin the chart tarball's sha256 (`--chart TGZ` or `--chart-url`); with a pin the `.sha256` sibling is not fetched |
 | `--context NAME` | kubectl/helm context (`KUBECONFIG` is honoured) |
 | `--url URL` | the address this machine reaches the cluster at (an IP becomes `aps.<ip>.sslip.io` as the public name); overrides Traefik discovery. `--url https://NAME[:PORT]` with no `tls.mode` and no certificate configured means TLS ends in front of the cluster: the installer sets `tls.mode=upstream`, `routes.host=NAME` and says so |
 | `--domain NAME`, `--domain-mode MODE` | one public name, everything else derived (below): `subdomains` (default with a domain) or `single-host` |
@@ -211,18 +212,25 @@ apsd stores no passwords. It is an OpenID Connect client (authorization code + P
   issuer's JWKS and needs `aud` to contain the client id (or an entry of `identity.external.audiences`). Roles come from the
   claim `identity.claims.roles` (default `groups`; an array of strings or an object keyed by role); the role
   `identity.claims.adminRole` (default `platform-admin`) makes a platform administrator. In this mode apsd never grants roles.
-  A Bearer JWT whose `client_id` is not apsd's is treated as a machine client's and gets an account on first use. List the client ids of
-  any other client that signs people in at the same provider (`identity.external.interactiveClients`), so their user tokens are not
-  mistaken for machines (those tokens never create an account; accounts are created at apsd's own login under the admission policy).
+  List the client ids of any other client that signs people in at the same provider (`identity.external.interactiveClients`): their
+  user tokens never create an account (accounts are created at apsd's own login under the admission policy).
+
+**Machine clients.** A Bearer JWT creates a machine account on first use only when its `client_id` (or `azp`) is listed in
+`identity.machineClients` (both modes; for a Zitadel machine user, its user name). A token from any other client works only for a
+person who already has an account, and never creates one: a person the admission policy turned away cannot get in through another
+client of the same provider. The list is empty by default; programs can always use personal access tokens instead.
 
 **The first user.** `identity.enrollment` is `first-user` by default: the first person to sign in becomes the owner (the bundled
 mode grants them `platform-admin`; external mode relies on your claim), after that apsd refuses accounts it has not seen (HTTP 403 at
 the callback). `open` lets every user the provider authenticates in; `invite` admits a new account only with an invite link from an administrator;
 `closed` admits nobody new and also switches the bundled Zitadel's self-registration off. The value only seeds the mode on the first
-start: an administrator changes it later with `PUT /v1/admin/enrollment` (audited), and the stored mode wins. Programs use **personal access tokens** (account page, or
+start: an administrator changes it later with `PUT /v1/admin/enrollment` (audited), and the stored mode wins. In every mode the
+very first human to sign in becomes the administrator (trust on first use), so sign in yourself before you share the address. The
+claim is recorded once: deleting that account later does not hand the role to the next person who signs in. Programs use **personal access tokens** (account page, or
 `POST /v1/me/tokens`; scopes `read`, `write`, `process`) as `Authorization: Bearer aps_pat_...`, or an IdP client-credentials JWT.
 
-**Sessions and keys.** The browser holds one sealed cookie (`aps_session`: AES-GCM, HttpOnly, SameSite=Lax) with a short-lived
+**Sessions and keys.** The browser holds one sealed cookie (`aps_session`: AES-GCM, HttpOnly, SameSite=Lax; named `__Host-aps_session` on https, so
+a sibling subdomain cannot plant one that shadows it) with a short-lived
 access token that apsd verifies locally; the refresh token stays server-side. Sign-out and "sign out everywhere" end the sessions;
 a disabled user is cut off on every replica within about a second, others within one access-token lifetime (`identity.accessTokenSeconds`, 300). The
 sealing keys are in the chart Secret (`cookie-key`, `cookie-key-previous`): to rotate, upgrade once with
@@ -248,7 +256,7 @@ earlier release gets them on the next bootstrap re-run (upgrade), or add them on
 
 **Administration.** Platform administrators get an **Administration** page (`/admin`) with four tabs: users (status, last sign-in,
 frames, albums and storage; disable, enable, sign out everywhere, delete the account and its data), enrollment (the sign-up mode),
-invites and the audit log. It is the face of the `/v1/admin` API (administrator sessions only: personal access tokens and links
+invites and the audit log. It is the face of the `/v1/admin` API (browser sessions of an administrator only: personal access tokens, identity-provider tokens and links
 are refused), and every change and every read is written to the audit log; an administrator cannot disable or delete themselves,
 and machine and service accounts are listed but cannot be changed (409). **Invites** are single-use links (`/invite/<token>`,
 shown once at creation, stored hashed) that admit one new account in `invite` mode; an invite made for an email only works for a
@@ -269,12 +277,24 @@ once on the replica that handled it and within about a second on the others; a r
 
 **Public albums.** An album's owner (or an editor) can also publish it: anyone with the address `/a/<slug>` can then view it without an
 account, with a link preview (Open Graph and Twitter metadata) for chat and social sites. Anonymous viewers get previews and zoomable
-tiles only; the original files (whose headers can carry the observing site and notes) are a separate per-album switch, off by default.
+tiles only; the original files (whose headers can carry the observing site and notes) are a separate per-album switch, off by default, that only the album's owner can turn on (an editor can publish the previews and turn originals off).
 Publicity is per album: a frame in a public album is not readable through any other route or album. A private, missing and
 un-published address are the same 404; un-publishing takes effect at once and the address stays dead (publishing again makes a new
 one). Both changes are in the audit log. The anonymous endpoints are rate limited per client address (30 requests/s, burst 300),
 per apsd replica; with `routes.enabled` the path `/a/` is routed to apsd with the rest of the sharing paths. An anonymous visitor
 never causes a render: a frame whose preview has not been made yet answers 202 until a signed-in viewer opens it.
+
+An album can also show **datasets** (light curves, stacks): the dataset's owner adds it, everyone who can see the album reads it
+(points the owner hid stay hidden), and a published album serves its points anonymously under the same rate limit. Nothing is copied:
+the album row only grants read access, so the dataset keeps updating and removing it from the album hides it again.
+
+### Target name lookup (optional, off by default)
+
+The Targets page matches a name against the user's own targets and the OBJECT headers of their frames, which needs nothing outside
+the cluster. It can also ask the CDS Sesame name resolver (SIMBAD, NED, VizieR) for names it does not know. That sends the typed name
+to the resolver, so it is off unless you turn it on: set `APS_NAME_RESOLVER_URL` on apsd to the resolver's base address (for CDS,
+`https://cds.unistra.fr/cgi-bin/nph-sesame/-ox`, its XML answer) with `api.extraEnv`, and allow the API to reach it with `networkPolicy.api.extraEgress`
+(port 443 to the resolver's addresses). Without it the page says the name lookup is off; coordinates always work.
 
 ## Re-running, upgrading, rolling back
 
@@ -287,6 +307,13 @@ the install smoke: a second run leaves the Secret, the Postgres pod and the data
 helm -n aps history aps
 helm -n aps rollback aps <revision>       # restores the previous manifests; apsd schema changes are additive
 ```
+
+The upgrade that gives apsd and the orchestrator their own database role moves the ownership of every table on its first start;
+[db-roles.md](db-roles.md) has the plan: what to back up, the order of events, how to check each step and how to roll back.
+
+This upgrade also adds four indexes (on `sources`, `frame_calibrations` and `frames`). apsd builds them in the background after it
+starts, with `CREATE INDEX CONCURRENTLY`, so writes are not blocked and start-up does not wait for them; on a large install they appear
+some minutes after the upgrade (one replica builds at a time, and an interrupted build is dropped and redone on the next start).
 
 A release stuck in `pending-install/upgrade` (an earlier run was killed mid-way) makes the script stop before changing anything and
 print the recovery: `helm rollback aps -n aps` when an earlier revision exists, otherwise `helm uninstall aps -n aps` (volumes and
@@ -321,6 +348,7 @@ Pass overrides with `--set key=value` and/or `--values file.yaml` (repeatable; t
 | Value | Default | Meaning |
 |---|---|---|
 | `global.imageRegistry`, `global.imageTag` | `ghcr.io/parsecpipeline`, chart appVersion | where the `aps-*` images come from |
+| `global.imageDigests` | `{}` | optional `aps-<name>: sha256:...` per image: the image is then pulled by digest, so a re-tag in the registry cannot change what runs. A release publish writes `dist/image-digests.yaml` with every pushed digest, ready for `-f`. |
 | `global.storageClass` | cluster default | StorageClass of the Postgres and object-store PVCs |
 | `traefik.install` | unset (auto) | `true` installs Traefik with the release, `false` reuses the cluster's; `install.sh` decides when unset |
 | `routes.enabled`, `routes.host`, `routes.port` | on, `aps.localtest.me` | the IngressRoutes; `routes.host` is required (see Names), `routes.port` when the public port is not 80/443 |
@@ -445,15 +473,25 @@ secrets:
 ```
 
 The database needs the `pg_sphere` extension and a direct or session-mode connection (the orchestrator's leader election is an advisory lock).
+Connect the app as a plain role, not a superuser, and give the chart a superuser connection in `db.external.admin.url` (or
+`db.external.admin.existingSecret`): a `db-setup` init container then creates `pg_sphere`, grants the app's role what it needs and
+gives the audit log and usage ledger to a role the app cannot act as (docs/db-roles.md).
 
 ### Secrets and GitOps
 
 The chart generates `aps-secrets` on the first install and reuses it on every upgrade (`lookup`), and keeps it on uninstall. Renderers
 that never talk to a cluster (Argo CD / Flux `helm template` mode) cannot see it and would regenerate it on every sync, which would
-lock apsd out of its own database: set `secrets.existingSecret` for GitOps (keys `db-password`, `s3-access-key`, `s3-secret-key`,
+lock apsd out of its own database: set `secrets.existingSecret` for GitOps (keys `db-password`, `db-app-password`, `s3-access-key`, `s3-secret-key`,
 `cookie-key`, `cookie-key-previous`; `cookie-key` is the base64 of 32 random bytes). The bundled Zitadel's Secret `aps-zitadel` (masterkey,
 config, admin password) is generated and kept the same way and the bootstrap Job writes the OIDC client Secrets; with GitOps
 `helm template` mode these also need a stable source.
+
+### Where the index files come from
+
+By default the fetcher downloads the 4100-series index files from `https://data.astrometry.net` and checks each against the
+sha256 the chart ships in `plateSolve.indexSource.sha256`; a file whose bytes do not match is refused and retried on the next
+pass. Extra series from `plateSolve.series` (the 5200-LITE profile, for instance) are checked by size only unless you list their
+digests there too. An `internalMirror` serves the same files, so the shipped digests still apply.
 
 ### What the node-label permission is
 
@@ -673,9 +711,10 @@ sh install.sh --chart ./aps-<version>.tgz \
 
 Download the chart tarball and its `.sha256` from the release, or `helm pull oci://ghcr.io/parsecpipeline/charts/aps --version <v>`, and
 pass it with `--chart` (local file) or host both files yourself and use `--chart-url https://mirror/aps-<v>.tgz` (the `.sha256` sibling is
-required and verified). For the index files set `plateSolve.indexSource.baseURL=https://mirror.example.org` (an internal mirror with the
-same `4100/` layout), or `plateSolve.indexSource.mode=preSeeded` after copying the files onto the nodes yourself. An OCI registry without
-TLS needs `--plain-http`.
+required and verified, or pin it with `--chart-sha256 <hex from the release>`; the pin is the stronger check because the sibling
+comes from the same server as the chart). For the index files set `plateSolve.indexSource.baseURL=https://mirror.example.org` (an internal mirror with the
+same `4100/` layout), or `plateSolve.indexSource.mode=preSeeded` after copying the files onto the nodes yourself. An OCI registry or a
+chart server without TLS needs `--plain-http`.
 
 ### Offline install from a bundle
 

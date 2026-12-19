@@ -18,7 +18,7 @@
 # Defaults rewritten at publish time by deploy/ci/package-chart.sh (aps_stamp_defaults); the committed values are the
 # "latest published chart" defaults.
 DEFAULT_CHART_URL="oci://ghcr.io/parsecpipeline/charts/aps" # @chart-url
-DEFAULT_VERSION="0.13.1" # @version
+DEFAULT_VERSION="0.14.0" # @version
 BRAND_NAME="Astro Pixel Platform" # @brand-name (generated from brand.yaml by deploy/helm/sync-brand.sh; this script is published alone)
 
 # --bootstrap (opt-in): single-node k3s. The pinned version, and the sha256 of the official installer script AT THAT
@@ -42,7 +42,10 @@ Usage: install.sh [flags]
   --values, -f FILE      Helm values file, repeatable (env APS_VALUES, space-separated)
   --set K=V              Helm --set, repeatable
   --chart DIR|TGZ        install a local chart directory or packaged chart (env APS_CHART)
-  --chart-url URL        https://...tgz (a .sha256 sibling is required and verified) or oci://... (env APS_CHART_URL)
+  --chart-url URL        https://...tgz (a .sha256 sibling is required and verified) or oci://... (env APS_CHART_URL);
+                         http:// is refused unless --plain-http is given
+  --chart-sha256 HEX     expected sha256 of the chart tgz (--chart TGZ or --chart-url https://...tgz); when given, the
+                         .sha256 sibling is not needed (env APS_CHART_SHA256)
   --version V            chart version (OCI references; env APS_VERSION)
   --helm-version V       pinned helm to download when none >= 3.14 is on PATH (default v3.19.0; env APS_HELM_VERSION)
   --context NAME         kubectl/helm context (env APS_CONTEXT; KUBECONFIG is honoured)
@@ -55,7 +58,8 @@ Usage: install.sh [flags]
                          mode applies to the default (or routes.host) name: subdomains adds files.<name> only
   --enrollment MODE      who may create an account: first-user (default), open, closed or invite (identity.enrollment)
   --url URL              the address users will open, overriding Traefik discovery (env APS_URL)
-  --plain-http           the OCI chart registry speaks plain HTTP (a local/lab registry; env APS_PLAIN_HTTP=1)
+  --plain-http           the chart source speaks plain HTTP: an OCI registry, or an http:// --chart-url (a local/lab
+                         server; env APS_PLAIN_HTTP=1)
   --download-bundle DIR  on a connected machine (needs only curl and sha256sum): download this release's offline bundle (images,
                          chart, Helm, k3s files; format in deploy/airgap/FORMAT.md) into DIR as an OCI image layout, every byte
                          verified against the bundle digest stamped into this script. --version V picks another release and then
@@ -150,6 +154,7 @@ NS="${APS_NAMESPACE:-aps}"
 REL="${APS_RELEASE:-aps}"
 CHART="${APS_CHART:-}"
 CHART_URL="${APS_CHART_URL:-}"
+CHART_SHA256="${APS_CHART_SHA256:-}"
 VERSION="${APS_VERSION:-$DEFAULT_VERSION}"
 HELM_VERSION="${APS_HELM_VERSION:-}"   # default: PINNED_HELM_VERSION (see ensure_helm)
 CTX="${APS_CONTEXT:-}"
@@ -189,6 +194,7 @@ parse_args() {
       --set) [ $# -ge 2 ] || die 2 "--set needs a value"; add_user "--set"; add_user "$2"; shift 2 ;;
       --chart) [ $# -ge 2 ] || die 2 "--chart needs a value"; CHART="$2"; shift 2 ;;
       --chart-url) [ $# -ge 2 ] || die 2 "--chart-url needs a value"; CHART_URL="$2"; shift 2 ;;
+      --chart-sha256) [ $# -ge 2 ] || die 2 "--chart-sha256 needs a value"; CHART_SHA256="$2"; shift 2 ;;
       --version) [ $# -ge 2 ] || die 2 "--version needs a value"; VERSION="$2"; shift 2 ;;
       --helm-version) [ $# -ge 2 ] || die 2 "--helm-version needs a value"; HELM_VERSION="$2"; shift 2 ;;
       --context) [ $# -ge 2 ] || die 2 "--context needs a value"; CTX="$2"; shift 2 ;;
@@ -1247,9 +1253,17 @@ print_upstream_mapping() {
 fetch_chart() {
   CHART_REF=""
   CHART_VERSIONED=""
+  if [ -n "$CHART_SHA256" ]; then
+    CHART_SHA256="$(printf '%s' "$CHART_SHA256" | tr 'A-F' 'a-f')"
+    printf '%s' "$CHART_SHA256" | grep -Eq '^[0-9a-f]{64}$' || die 2 "--chart-sha256 must be 64 hex digits"
+  fi
   if [ -n "$CHART" ]; then
     [ -e "$CHART" ] || die 2 "--chart $CHART does not exist"
     CHART_REF="$CHART"
+    if [ -n "$CHART_SHA256" ]; then
+      [ -f "$CHART" ] || die 2 "--chart-sha256 applies to a packaged chart (.tgz), not the directory $CHART"
+      [ "$(sha256_of "$CHART")" = "$CHART_SHA256" ] || die 2 "checksum mismatch for $CHART; refusing to install it"
+    fi
     if [ -d "$CHART" ] && ! { ls "$CHART"/charts/argo-workflows-*.tgz && ls "$CHART"/charts/traefik-*.tgz && ls "$CHART"/charts/zitadel-*.tgz; } >/dev/null 2>&1; then
       say "building chart dependencies"
       hm dependency build "$CHART" >&2 || die 2 "helm dependency build failed"
@@ -1259,14 +1273,23 @@ fetch_chart() {
   _u="${CHART_URL:-$DEFAULT_CHART_URL}"
   [ -n "$_u" ] || die 2 "no chart source: pass --chart DIR|TGZ or --chart-url URL"
   case "$_u" in
-    oci://*) CHART_REF="$_u"; CHART_VERSIONED=1 ;;
+    oci://*)
+      [ -z "$CHART_SHA256" ] || die 2 "--chart-sha256 applies to a .tgz chart; an oci:// chart is checked by its registry digest"
+      CHART_REF="$_u"; CHART_VERSIONED=1 ;;
     http://*|https://*)
+      case "$_u" in
+        http://*) [ -n "$PLAIN_HTTP" ] || die 2 "refusing to download the chart over plain http ($_u); use https://, or pass --plain-http for a local/lab server" ;;
+      esac
       mk_tmp
       _f="$TMP/chart.tgz"
       say "downloading the chart from $_u"
       fetch "$_u" "$_f" || die 2 "download of $_u failed"
-      fetch "$_u.sha256" "$TMP/chart.tgz.sha256" || die 2 "download of $_u.sha256 failed (the checksum file is required)"
-      _sum="$(cut -d' ' -f1 <"$TMP/chart.tgz.sha256" | head -n 1)"
+      if [ -n "$CHART_SHA256" ]; then
+        _sum="$CHART_SHA256"
+      else
+        fetch "$_u.sha256" "$TMP/chart.tgz.sha256" || die 2 "download of $_u.sha256 failed (the checksum file is required unless --chart-sha256 is given)"
+        _sum="$(cut -d' ' -f1 <"$TMP/chart.tgz.sha256" | head -n 1)"
+      fi
       [ "$(sha256_of "$_f")" = "$_sum" ] || die 2 "checksum mismatch for the downloaded chart $_u; refusing to install it"
       CHART_REF="$_f" ;;
     *) die 2 "unsupported chart URL \"$_u\" (use https://...tgz or oci://...)" ;;
@@ -1604,7 +1627,7 @@ jget() { awk -F'\t' -v p="$2" '$1 == p { print $2; exit }' "$1"; }
 jcount() { awk -F'\t' -v p="$1" 'BEGIN { m = -1 } index($1, p) == 1 { split(substr($1, length(p) + 1), a, "/"); if (a[1] + 0 > m) m = a[1] + 0 } END { print m + 1 }' "$2"; }
 
 # The root digest of this release's offline bundle, stamped at publish time (deploy/airgap/publish-bundle.sh).
-BUNDLE_DIGEST_STAMPED="sha256:625437a126af05e70365ab26461d4445fe2a838378bbdffa2c91fcd02e812cee" # @bundle-digest
+BUNDLE_DIGEST_STAMPED="sha256:0eeac59f201c5b96ff4713468866446bb90f91647cc0dd83d9852468df344d8e" # @bundle-digest
 # The manifest digests of the published astrometry index sets ("SET=sha256:... SET=sha256:..."), stamped at release time from
 # deploy/airgap/index-sets.lock. A set is never read by tag alone: its manifest must match this list or --indexes-digest.
 INDEX_SET_DIGESTS_STAMPED="wide=sha256:f2567eedf4b6d4d1ce614a091cbcec98b0a999cd2b1bd5445de5a4dcdd8d267e" # @index-set-digests

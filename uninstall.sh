@@ -164,6 +164,28 @@ confirm() {
   case "$_ans" in y|Y|yes|YES) return 0 ;; *) die 2 "aborted by the user" ;; esac
 }
 
+# purge_path_ok PATH: the path may be emptied by a purge (as root, on every node): an absolute, normalised path of at least two
+# directories in a plain character set (it is also written into the purge pod's JSON), and not a system directory. A typo in
+# plateSolve.indexes.hostPath or referenceCatalog.hostPath (or APS_INDEX_PATH / APS_REFCAT_DIR) must never empty /var/lib or /etc.
+purge_path_ok() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$1" in *[!A-Za-z0-9._/-]*|*/|*//*|*/./*|*/../*|*/.|*/..) return 1 ;; esac
+  case "${1#/}" in */*) ;; *) return 1 ;; esac
+  case "$1" in
+    /etc|/etc/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/boot|/boot/*|/run|/run/*|/bin|/bin/*|/sbin|/sbin/*) return 1 ;;
+    /lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|/usr|/usr/*|/root|/root/*) return 1 ;;
+    /var/lib/kubelet|/var/lib/kubelet/*|/var/lib/rancher|/var/lib/rancher/*|/var/lib/containerd|/var/lib/containerd/*|/var/lib/docker|/var/lib/docker/*) return 1 ;;
+    /var/lib|/var/log|/var/run|/var/tmp|/var/cache|/var/spool|/var/mail|/var/opt|/var/backups) return 1 ;;
+    /home/*/*) ;;
+    /home/*) return 1 ;;
+  esac
+  return 0
+}
+need_purge_path() { # need_purge_path PATH WHAT: die (before anything is removed) when PATH is not safe to empty
+  _npp="$1"; while :; do case "$_npp" in /*/) _npp="${_npp%/}" ;; *) break ;; esac; done   # the chart accepts a trailing slash
+  purge_path_ok "$_npp" || die 2 "refusing to purge $2 at \"$1\": not a dedicated data directory (an absolute path of at least two directories, not a system directory such as /var/lib or /etc). Empty it by hand if it really is the $2."
+}
+
 purge_pod() { # purge_pod NODE IMAGE HOSTPATH NAMESPACE [KIND]: empty the hostPath on NODE with a one-shot pod pinned there (KIND index | catalog)
   _node="$1"; _img="$2"; _path="$3"; _pns="$4"; _kind="${5:-index}"
   _pod="aps-$_kind-purge-$(printf '%s' "$_node" | tr 'A-Z.' 'a-z-' | cut -c1-40)"
@@ -224,6 +246,9 @@ EOF
       { kc -n "$SYS_NS" get pods -l "app.kubernetes.io/instance=$REL,app.kubernetes.io/component=catalog-fetcher" -o 'jsonpath={range .items[*]}{.spec.nodeName}{"\n"}{end}' 2>/dev/null
         kc get nodes -l "$CT_LABEL" -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null; } | grep -v '^$' | sort -u)"
   fi
+
+  [ -z "$PURGE_INDEXES" ] || need_purge_path "$IX_PATH" "the astrometry indexes"
+  [ -z "$PURGE_CATALOG" ] || need_purge_path "$CT_PATH" "the reference catalog"
 
   if hm status "$REL" -n "$NS" >/dev/null 2>&1; then
     say "Uninstalling release \"$REL\" from namespace \"$NS\""
@@ -334,16 +359,18 @@ prepare_k3s_removal() {
 }
 
 remove_k3s() {
+  # checked before anything is removed (the k3s uninstaller cannot be undone)
+  _ixp="${IX_PATH:-${APS_INDEX_PATH:-/var/lib/aps/astrometry-index}}"; _ctp="${CT_PATH:-${APS_REFCAT_DIR:-/var/lib/aps/refcat}}"
+  [ -z "$PURGE_INDEXES" ] || need_purge_path "$_ixp" "the astrometry indexes"
+  [ -z "$PURGE_CATALOG" ] || need_purge_path "$_ctp" "the reference catalog"
   say "Removing k3s ($K3S_UNINSTALL)"
   sh "$K3S_UNINSTALL" </dev/null || die 3 "$K3S_UNINSTALL failed"
   if [ -n "$PURGE_INDEXES" ]; then
     # k3s is single-node here and this host is that node: the index hostPath is outside k3s, so remove it directly.
-    _ixp="${IX_PATH:-${APS_INDEX_PATH:-/var/lib/aps/astrometry-index}}"
     rm -rf "$_ixp" && say "removed $_ixp"
     rmdir "$(dirname "$_ixp")" 2>/dev/null || true
   fi
   if [ -n "$PURGE_CATALOG" ]; then
-    _ctp="${CT_PATH:-${APS_REFCAT_DIR:-/var/lib/aps/refcat}}"
     rm -rf "$_ctp" && say "removed $_ctp"
     rmdir "$(dirname "$_ctp")" 2>/dev/null || true
   fi
