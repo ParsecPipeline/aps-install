@@ -18,7 +18,7 @@
 # Defaults rewritten at publish time by deploy/ci/package-chart.sh (aps_stamp_defaults); the committed values are the
 # "latest published chart" defaults.
 DEFAULT_CHART_URL="oci://ghcr.io/parsecpipeline/charts/aps" # @chart-url
-DEFAULT_VERSION="0.15.0" # @version
+DEFAULT_VERSION="0.16.0" # @version
 BRAND_NAME="Astro Pixel Platform" # @brand-name (generated from brand.yaml by deploy/helm/sync-brand.sh; this script is published alone)
 
 # --bootstrap (opt-in): single-node k3s. The pinned version, and the sha256 of the official installer script AT THAT
@@ -50,7 +50,8 @@ Usage: install.sh [flags]
   --helm-version V       pinned helm to download when none >= 3.14 is on PATH (default v3.19.0; env APS_HELM_VERSION)
   --context NAME         kubectl/helm context (env APS_CONTEXT; KUBECONFIG is honoured)
   --timeout DUR          helm --wait / readiness budget (default 15m; env APS_TIMEOUT)
-  --wait-indexes[=DUR]   also wait (default 30m) for every eligible node to hold the astrometry indexes;
+  --wait-indexes[=DUR]   also wait (default 30m) for every eligible node to hold the astrometry indexes (with
+                         referenceData.mode=volume: for the refdata-populate Job to fill the shared volume);
                          without it the install only reports index progress and never blocks on it
   --domain NAME          the public name; every other name is derived from it (sets routes.host and domain.name)
   --domain-mode MODE     subdomains (default with --domain): app on NAME, id.NAME, files.NAME (pixels, a separate origin), argo.NAME;
@@ -1458,10 +1459,12 @@ wait_app() {
   [ "$DISCOVERED" = 0 ] || warn "the app is ready, but $POLL_URL does not answer from this machine (firewall, DNS, or Traefik still starting: kubectl -n $TRAEFIK_NS get pods -l app.kubernetes.io/name=traefik)"
 }
 
-# Sets IX_READY IX_TOTAL IX_SET IX_LINE; IX_TOTAL=-1 when plate solving is disabled (no index DaemonSet).
+# Sets IX_READY IX_TOTAL IX_SET IX_LINE; IX_TOTAL=-1 when there is no index DaemonSet (plate solving disabled, or referenceData.mode=volume).
+# The DaemonSet lives in the chart's system namespace (namespaces.system, else <namespace>-system).
 index_state() {
   IX_READY=0; IX_TOTAL=-1; IX_SET=""; IX_LINE=""
-  _ds="$(kc -n "$NS" get ds "$REL-index-fetcher" -o 'jsonpath={.status.desiredNumberScheduled}|{.spec.template.spec.containers[0].env[?(@.name=="SET_ID")].value}|{.spec.template.spec.containers[0].env[?(@.name=="LABEL_KEY")].value}' 2>/dev/null)" || return 0
+  _sysns="$(user_value namespaces system)"; [ -n "$_sysns" ] || _sysns="${NS}-system"
+  _ds="$(kc -n "$_sysns" get ds "$REL-index-fetcher" -o 'jsonpath={.status.desiredNumberScheduled}|{.spec.template.spec.containers[0].env[?(@.name=="SET_ID")].value}|{.spec.template.spec.containers[0].env[?(@.name=="LABEL_KEY")].value}' 2>/dev/null)" || return 0
   _tot=""; _lk=""
   IFS='|' read -r _tot IX_SET _lk <<EOF
 $_ds
@@ -1482,9 +1485,61 @@ EOF
   [ -z "$_prog" ] || IX_LINE="$IX_LINE; progress:$_prog"
 }
 
+# referenceData.mode=volume: the newest refdata-populate Job of this release fills the shared volume (the chart names one per selection).
+# Sets RD_JOB (empty: none), RD_STATE (running | complete | failed) and RD_LINE (with the last progress line of each container).
+refdata_state() {
+  RD_JOB=""; RD_STATE=""; RD_LINE=""
+  _rj="$(kc -n "$NS" get job -l "app.kubernetes.io/component=refdata-populate,app.kubernetes.io/instance=$REL" --sort-by=.metadata.creationTimestamp \
+    -o 'jsonpath={range .items[*]}{.metadata.name}|{.status.succeeded}|{.status.conditions[?(@.type=="Failed")].status}|{.status.failed}{"\n"}{end}' 2>/dev/null | tail -n 1)"
+  [ -n "$_rj" ] || return 0
+  IFS='|' read -r RD_JOB _rs _rf _rn <<EOF
+$_rj
+EOF
+  [ -n "$RD_JOB" ] || return 0
+  if [ "${_rs:-0}" -ge 1 ] 2>/dev/null; then RD_STATE=complete
+  elif [ "$_rf" = True ]; then RD_STATE=failed
+  else RD_STATE=running; fi
+  RD_LINE="reference data: populate Job $RD_JOB $RD_STATE"
+  [ "${_rn:-0}" -ge 1 ] 2>/dev/null && [ "$RD_STATE" = running ] && RD_LINE="$RD_LINE (retry after $_rn failed attempt(s))"
+  if [ "$RD_STATE" = running ]; then
+    for _c in indexes catalog; do
+      _p="$(kc -n "$NS" logs "job/$RD_JOB" -c "$_c" --tail=50 2>/dev/null | sed -n 's/.*run\.sh: progress: //p' | tail -n 1)"
+      [ -z "$_p" ] || RD_LINE="$RD_LINE; $_c $_p files"
+    done
+  fi
+  return 0
+}
+
+report_refdata() {
+  refdata_state
+  if [ -z "$RD_JOB" ]; then
+    say "reference data: referenceData.mode=volume without a populate Job (referenceData.writeVolume is empty): the shared volume must already hold the sets (docs/cloud.md); nothing to wait for"
+    return 0
+  fi
+  say "$RD_LINE"
+  if [ "$WAIT_INDEXES" -gt 0 ] && [ "$RD_STATE" = running ]; then
+    _end=$(( $(date +%s) + WAIT_INDEXES ))
+    say "waiting up to ${WAIT_INDEXES}s for the populate Job (Ctrl-C is safe: it continues in the cluster)"
+    while [ "$RD_STATE" = running ] && [ "$(date +%s)" -lt "$_end" ]; do
+      sleep "$POLL"
+      refdata_state
+    done
+    say "$RD_LINE"
+  fi
+  case "$RD_STATE" in
+    running) say "solve and photometry are not ready until it completes; the app is usable (follow it: kubectl -n $NS logs -f job/$RD_JOB --all-containers --prefix)" ;;
+    failed) warn "the populate Job $RD_JOB ran out of retries: kubectl -n $NS logs job/$RD_JOB --all-containers --prefix. Fix the cause, delete the Job (kubectl -n $NS delete job $RD_JOB) and re-run this installer" ;;
+  esac
+  return 0
+}
+
 report_indexes() {
   index_state
-  if [ "$IX_TOTAL" -lt 0 ]; then say "index sets: plate solving is disabled (plateSolve.enabled=false)"; return 0; fi
+  if [ "$IX_TOTAL" -lt 0 ]; then
+    _rdm="$(user_value referenceData mode)"; [ -n "$_rdm" ] || _rdm="$(release_value referenceData mode)"
+    if [ "$_rdm" = volume ]; then report_refdata; return 0; fi
+    say "index sets: plate solving is disabled (plateSolve.enabled=false)"; return 0
+  fi
   say "$IX_LINE"
   if [ "$WAIT_INDEXES" -gt 0 ] && [ "$IX_READY" -lt "$IX_TOTAL" ]; then
     _end=$(( $(date +%s) + WAIT_INDEXES ))
@@ -1536,7 +1591,7 @@ MSG
   Further sign-ups follow identity.enrollment (default first-user: closed after the first). Accounts, passwords and
   passkeys live in the identity provider; its admin login is in the Secret aps-zitadel (see docs/install.md, Identity).
 
-  Solve progress per node:   kubectl get nodes -L aps/index-set
+  Solve progress per node:   kubectl get nodes -L aps/index-set   (referenceData.mode=volume: kubectl -n $NS get job -l app.kubernetes.io/component=refdata-populate)
   Upgrade:                   re-run this installer (same flags); data and secrets are kept
   Uninstall (keeps data):    curl -sfL $UNINSTALL_URL | sh -s -- -n $NS --release $REL --yes
                              (add --purge-data to delete the database and stored frames too)
@@ -1627,7 +1682,7 @@ jget() { awk -F'\t' -v p="$2" '$1 == p { print $2; exit }' "$1"; }
 jcount() { awk -F'\t' -v p="$1" 'BEGIN { m = -1 } index($1, p) == 1 { split(substr($1, length(p) + 1), a, "/"); if (a[1] + 0 > m) m = a[1] + 0 } END { print m + 1 }' "$2"; }
 
 # The root digest of this release's offline bundle, stamped at publish time (deploy/airgap/publish-bundle.sh).
-BUNDLE_DIGEST_STAMPED="sha256:1a0367a2965824d846c6cbe8835898385c481b00245142cb03899694deb9f5d5" # @bundle-digest
+BUNDLE_DIGEST_STAMPED="sha256:d3d0a43dee4df66f3dcfa0785ed88c10e13e3eac061667d06ab0ee3b5dafaab8" # @bundle-digest
 # The manifest digests of the published astrometry index sets ("SET=sha256:... SET=sha256:..."), stamped at release time from
 # deploy/airgap/index-sets.lock. A set is never read by tag alone: its manifest must match this list or --indexes-digest.
 INDEX_SET_DIGESTS_STAMPED="wide=sha256:f2567eedf4b6d4d1ce614a091cbcec98b0a999cd2b1bd5445de5a4dcdd8d267e" # @index-set-digests

@@ -15,6 +15,9 @@ curl -sfL https://raw.githubusercontent.com/parsecpipeline/aps-install/main/inst
   --namespace aps --values my-values.yaml --set routes.host=aps.example.org
 ```
 
+For Google Cloud there are two other installs: the chart on GKE Autopilot ([cloud-gke.md](cloud-gke.md)) and the serverless
+profile on Cloud Run, with no cluster ([cloud-serverless.md](cloud-serverless.md), which has a table to choose between the three).
+
 Everything the script does is visible in the script (`sh install.sh --help` lists the flags). It never uses `sudo`, never edits your
 kubeconfig, writes only to a temporary directory it removes on exit, and runs `helm upgrade --install` on the chart
 `oci://ghcr.io/parsecpipeline/charts/aps` (pinned to the version the script was published with).
@@ -493,13 +496,18 @@ sha256 the chart ships in `plateSolve.indexSource.sha256`; a file whose bytes do
 pass. Extra series from `plateSolve.series` (the 5200-LITE profile, for instance) are checked by size only unless you list their
 digests there too. An `internalMirror` serves the same files, so the shipped digests still apply.
 
+On a cluster whose nodes come and go (a cloud node autoscaler, GKE Autopilot), set `referenceData.mode=volume`: the indexes and the
+catalog then come from one shared read-only volume, filled once by the `refdata-populate` Job with the same verification, instead of
+a copy per node (no DaemonSets, hostPaths or node labels). See [cloud.md](cloud.md).
+
 ### What the node-label permission is
 
 The index fetcher runs one pod per node and labels its own node (`aps/index-set=<id>`) when its index files are complete; solve
 pods are only scheduled onto labelled nodes. For that its ServiceAccount holds a ClusterRole with exactly `nodes: get, patch`.
 Kubernetes RBAC cannot restrict a patch to the pod's own node or to one label; a ValidatingAdmissionPolicy that does is the documented
-follow-up (see the header of `templates/index-daemonset.yaml`). If you cannot accept this, set `plateSolve.enabled=false`, or pre-seed the
-indexes and the label yourself with `plateSolve.indexSource.mode=preSeeded`.
+follow-up (see the header of `templates/index-daemonset.yaml`). If you cannot accept this, set `plateSolve.enabled=false`, pre-seed the
+indexes and the label yourself with `plateSolve.indexSource.mode=preSeeded`, or read them from a shared volume with
+`referenceData.mode=volume` ([cloud.md](cloud.md)), which needs no node permission at all.
 
 The reference catalog fetcher (`referenceCatalog.enabled`, `templates/catalog-daemonset.yaml`) works the same way with its own
 ServiceAccount, the same `nodes: get, patch` ClusterRole and its own admission policy under the same `plateSolve.indexes.nodePolicy`
@@ -561,6 +569,11 @@ By default every account is on the built-in `unlimited` plan and nothing is refu
 (`metering.plans`, a list of `{name, entitlements: [...]}`; the format and the feature names are commented in `values.yaml`) and set
 `metering.defaultPlan`; the install fails when the default names no plan. Administrators assign plans on the Admin page. What is
 measured and how a quota behaves: [metering.md](metering.md).
+
+**Prices.** `metering.rates` (default `{}`, unrated) is a rate card: a `currency`, quoted decimal `prices` per feature and an
+optional `platformFeeMonthly`. With it each account sees what its usage costs, a forecast for the month, and can set a monthly
+spend limit; without it no money is shown anywhere. The format is commented in `values.yaml`; how costs are computed is in
+[metering.md](metering.md#prices-costs-and-spend-limits).
 
 ## Monitoring
 
