@@ -212,11 +212,18 @@ apsd stores no passwords. It is an OpenID Connect client (authorization code + P
   any OIDC issuer (Google, Entra ID, Okta, Keycloak, ...). Set `identity.external.issuer`, `identity.external.clientId` and
   `identity.external.clientSecret.existingSecret` (a Secret you create, key `client-secret`), and register the client with the
   redirect URI `<public URL>/auth/callback` (code flow with PKCE, refresh tokens). apsd verifies **JWT access tokens** against the
-  issuer's JWKS and needs `aud` to contain the client id (or an entry of `identity.external.audiences`). Roles come from the
+  issuer's JWKS (or, with `identity.external.sessionToken=id`, builds browser sessions on the ID token, for providers whose access
+  tokens are opaque) and needs `aud` to contain the client id (or an entry of `identity.external.audiences`). Roles come from the
   claim `identity.claims.roles` (default `groups`; an array of strings or an object keyed by role); the role
   `identity.claims.adminRole` (default `platform-admin`) makes a platform administrator. In this mode apsd never grants roles.
   List the client ids of any other client that signs people in at the same provider (`identity.external.interactiveClients`): their
   user tokens never create an account (accounts are created at apsd's own login under the admission policy).
+  **Google**: set `identity.external.ownerEmail` to your own address (required). Google sends no roles, so the account with that
+  verified address is the platform administrator, and nobody else gets an account before it has signed in. The rest follows from the
+  issuer: ID-token sessions, `access_type=offline&prompt=consent`, and no `offline_access` scope. Use a Gmail or Google Workspace
+  address: for others Google's "verified" can be out of date. Google sends no user name either: set
+  `identity.claims.username=email` or `name` (other users see it in the share dialog). Programs use personal access tokens: Google's
+  own access tokens are not accepted as Bearer tokens.
 
 **Machine clients.** A Bearer JWT creates a machine account on first use only when its `client_id` (or `azp`) is listed in
 `identity.machineClients` (both modes; for a Zitadel machine user, its user name). A token from any other client works only for a
