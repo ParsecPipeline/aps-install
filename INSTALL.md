@@ -365,6 +365,7 @@ Pass overrides with `--set key=value` and/or `--values file.yaml` (repeatable; t
 | `uploads.*`, `reads.*` | 64g per file, 8Mi parts | the direct-to-store upload limit model and presigned read URLs: [docs/scale.md](scale.md) |
 | `routes.api/auth/web/identity.middlewares` | none | extra Traefik Middleware references per route (rate limits for `/auth` and the login, forward-auth) |
 | `tls.mode` | `none` | `none`, `certManager` (needs `routes.host`, `tls.certManager.issuerRef.name`), `secret` (`tls.secretName`) or `upstream` (TLS ends in front of Traefik; needs `routes.host`) |
+| `web.exampleAlbum` | empty | the address of a public album (16 characters, a-z and 2-7) that the front page offers as "Open an example night"; empty shows no link |
 | `plateSolve.enabled` | `true` | per-node indexes + solving; `false` = no DaemonSet, no solve |
 | `plateSolve.preset` | `wide` | `telescope` (narrow, 4107-4114) / `wide` (4107-4119, ~0.3 GB) / `custom` (`plateSolve.indexFiles`) |
 | `plateSolve.indexes.hostPath` | `/var/lib/aps/astrometry-index` | node-local path |
